@@ -19,6 +19,7 @@ import {
 } from "../utils/dockerUtils";
 import { getDockerPath } from "../docker/execPolicy.js";
 import { createTar } from "../utils/tar";
+import { validateServerTarball } from "./tarball";
 
 // Constants
 const ARTIZO_BIN = "/tmp/.artizo/bin";
@@ -176,6 +177,20 @@ export class ContainerBootstrap {
     // Use pre-downloaded buffer if provided, otherwise download here.
     getLogger().debug(`[install] ${serverBuffer ? "using pre-downloaded" : "downloading"} server...`);
     const serverBuf = serverBuffer ?? await this.downloadServer(serverUrl);
+
+    // Nothing in the tarball may be a link or resolve outside the install
+    // dir once it is extracted (links are created as-is and later entries
+    // write through them).
+    try {
+      validateServerTarball(serverBuf);
+    } catch (err) {
+      try {
+        child.kill();
+      } catch {
+        /* best effort */
+      }
+      throw err;
+    }
 
     getLogger().debug(`[install] streaming tarball to setup.sh...`);
     // Auth files go first: for each, a relative-path line followed by a

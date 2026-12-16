@@ -30,7 +30,11 @@ vi.mock("node:child_process", () => ({
 import { spawn } from "node:child_process";
 import {
   decodeSshAuthority,
+  ensureRelayDir,
+  relayBaseDir,
+  relayFileStem,
   startRelayDaemon,
+  writeRelayScript,
 } from "../../src/remote/containerProxy";
 
 const mockSpawn = vi.mocked(spawn);
@@ -189,12 +193,86 @@ describe("containerProxy", () => {
     });
   });
 
+  describe("relay dir and script", () => {
+    it("builds a per-user base dir and a safe file stem", () => {
+      expect(relayBaseDir(1000)).toBe("/tmp/artizo-1000");
+      expect(relayFileStem("../etc/passwd")).toBe("___etc_passwd");
+      expect(relayFileStem("a".repeat(80))).toHaveLength(64);
+    });
+
+    it("creates the private dir and accepts it on the second call", () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relaydir-test-"));
+      fs.rmdirSync(dir);
+      try {
+        ensureRelayDir(dir);
+        ensureRelayDir(dir);
+        expect(fs.lstatSync(dir).isDirectory()).toBe(true);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it.skipIf(process.platform === "win32")(
+      "refuses a dir that is not mode 0700",
+      () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relaydir-open-"));
+        fs.chmodSync(dir, 0o755);
+        try {
+          expect(() => ensureRelayDir(dir)).toThrow(/0700/);
+        } finally {
+          fs.rmSync(dir, { recursive: true, force: true });
+        }
+      },
+    );
+
+    it.skipIf(process.platform === "win32")(
+      "refuses a symlink where the dir should be",
+      () => {
+        const base = fs.mkdtempSync(path.join(os.tmpdir(), "relaydir-link-"));
+        const real = path.join(base, "real");
+        const link = path.join(base, "link");
+        fs.mkdirSync(real);
+        fs.symlinkSync(real, link);
+        try {
+          expect(() => ensureRelayDir(link)).toThrow(/not a directory/);
+        } finally {
+          fs.rmSync(base, { recursive: true, force: true });
+        }
+      },
+    );
+
+    it.skipIf(process.platform === "win32")(
+      "writes the script without following a pre-planted symlink",
+      () => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relayscript-"));
+        const victim = path.join(dir, "victim");
+        const scriptPath = path.join(dir, "relay.mjs");
+        fs.writeFileSync(victim, "original", "utf-8");
+        fs.symlinkSync(victim, scriptPath);
+        try {
+          writeRelayScript(scriptPath, "console.log('relay')");
+          expect(fs.readFileSync(victim, "utf-8")).toBe("original");
+          expect(fs.lstatSync(scriptPath).isSymbolicLink()).toBe(false);
+          expect(fs.readFileSync(scriptPath, "utf-8")).toContain("relay");
+        } finally {
+          fs.rmSync(dir, { recursive: true, force: true });
+        }
+      },
+    );
+  });
+
   describe("startRelayDaemon", () => {
+    const relayBase = (): string => {
+      const uid = typeof process.getuid === "function" ? process.getuid() : 0;
+      return `/tmp/artizo-${uid}`;
+    };
+
     afterEach(() => {
-      // Clean up any temp files created
-      const tmp = os.tmpdir();
+      // Clean up any files created in the private relay dir.
+      const tmp = relayBase();
+      if (!fs.existsSync(tmp)) return;
       for (const f of fs.readdirSync(tmp)) {
-        if (f.startsWith("artizo-relay") || f === "artizo-relay.mjs") {
+        if (f.startsWith("relay-") || f === "relay.mjs") {
           try {
             fs.unlinkSync(path.join(tmp, f));
           } catch {
@@ -206,10 +284,7 @@ describe("containerProxy", () => {
 
     it("spawns a detached node process and returns the port from meta file", async () => {
       const containerId = "abc123";
-      const metaFile = path.join(
-        os.tmpdir(),
-        `artizo-relay-${containerId}.meta.json`,
-      );
+      const metaFile = path.join(relayBase(), `relay-${containerId}.meta.json`);
 
       // The mocked spawn writes the meta file shortly after it's called,
       // so waitForMetaFile picks it up.
@@ -237,7 +312,7 @@ describe("containerProxy", () => {
 
       expect(result.relayPort).toBe(54321);
       expect(result.pid).toBe(12345);
-      expect(result.pidFile).toContain(`artizo-relay-${containerId}.pid`);
+      expect(result.pidFile).toContain(`relay-${containerId}.pid`);
 
       // Verify spawn was called with detached: true
       const spawnCall = mockSpawn.mock.calls[0];
@@ -295,10 +370,7 @@ describe("containerProxy", () => {
 
     it("writes a relay script with correct container info", async () => {
       const containerId = "script-test";
-      const metaFile = path.join(
-        os.tmpdir(),
-        `artizo-relay-${containerId}.meta.json`,
-      );
+      const metaFile = path.join(relayBase(), `relay-${containerId}.meta.json`);
 
       mockSpawn.mockImplementation(() => {
         setTimeout(() => {
@@ -321,7 +393,7 @@ describe("containerProxy", () => {
         dockerPath: "/usr/bin/docker",
       });
 
-      const scriptPath = path.join(os.tmpdir(), "artizo-relay.mjs");
+      const scriptPath = path.join(relayBase(), "relay.mjs");
       const script = fs.readFileSync(scriptPath, "utf-8");
 
       // The script should embed the container ID, node path, docker path,
@@ -350,11 +422,8 @@ describe("containerProxy", () => {
 
     it("cleans up stale PID/meta files before starting", async () => {
       const containerId = "cleanup-test";
-      const pidFile = path.join(os.tmpdir(), `artizo-relay-${containerId}.pid`);
-      const metaFile = path.join(
-        os.tmpdir(),
-        `artizo-relay-${containerId}.meta.json`,
-      );
+      const pidFile = path.join(relayBase(), `relay-${containerId}.pid`);
+      const metaFile = path.join(relayBase(), `relay-${containerId}.meta.json`);
 
       // Write stale files
       fs.writeFileSync(pidFile, "999999996");

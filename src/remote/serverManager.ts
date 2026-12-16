@@ -28,6 +28,7 @@
 
 import { randomBytes, randomUUID } from "node:crypto";
 import { posix as pathPosix } from "node:path";
+import * as vscode from "vscode";
 import type { Host } from "../host/host";
 import { type ProductInfo, buildServerDownloadUrl } from "./productInfo";
 import { getPlatformAdapter } from "../platform";
@@ -663,7 +664,17 @@ export class ServerManager implements IServerManager {
     await this.bootstrapBusyboxAndDeployTools(containerId, arch, user);
 
     const adapter = await getPlatformAdapter();
-    const authFiles = adapter.readAuthFiles?.() ?? [];
+    // The token is written into every container the user opens unless this
+    // is turned off. Currently only Kiro has auth files to forward.
+    const forwardAuth = vscode.workspace
+      .getConfiguration("artizo")
+      .get<boolean>("forwardAuthToken", true);
+    const authFiles = forwardAuth ? (adapter.readAuthFiles?.() ?? []) : [];
+    if (!forwardAuth) {
+      getLogger().info(
+        "[install] auth files not forwarded (artizo.forwardAuthToken is off)",
+      );
+    }
 
     // Download server tarball client-side and verify checksum before
     // streaming it into the container.
@@ -708,7 +719,7 @@ export class ServerManager implements IServerManager {
         }
         if (policy === "warn") {
           getLogger().info(
-            `[install] warning: no checksum available (${result.reason}), proceeding with HTTPS-only protection`,
+            `[install] warning: no checksum available (${result.reason}), proceeding without checksum verification`,
           );
         }
         // "allow": proceed silently

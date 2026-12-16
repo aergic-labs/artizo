@@ -2,7 +2,7 @@
   "name": "artizo",
   "displayName": "Artizo Dev Containers",
   "description": "Develop inside Docker containers. Define your environment as code with devcontainer.json for isolated, reproducible development.",
-  "version": "0.11.7",
+  "version": "0.11.8",
   "publisher": "aergic",
   "productName": "Artizo",
   "license": "AGPL-3.0-only",
@@ -33,8 +33,17 @@
         "artizo.sshPath",
         "artizo.dotfiles.repository",
         "artizo.dotfiles.installCommand",
-        "artizo.dotfiles.targetPath"
+        "artizo.dotfiles.targetPath",
+        "artizo.copyGitConfig",
+        "artizo.fileLog",
+        "artizo.askpass",
+        "artizo.askpassCacheTtl",
+        "artizo.askpassKeyRotationDays",
+        "artizo.remote.ssh.mirrorExtensions"
       ]
+    },
+    "virtualWorkspaces": {
+      "supported": false
     }
   },
   "extensionKind": [
@@ -249,6 +258,11 @@
         "title": "Artizo: Remove Volume",
         "category": "Dev Containers (Artizo)",
         "icon": "$(trash)"
+      },
+      {
+        "command": "artizo.clearAskpassCache",
+        "title": "Clear Cached SSH Passwords and Passphrases",
+        "category": "Dev Containers (Artizo)"
       }
     ],
     "views": {
@@ -453,37 +467,44 @@
         "artizo.dotfiles.repository": {
           "type": "string",
           "default": "",
-          "description": "Dotfiles repository URL to clone into containers."
+          "description": "Dotfiles repository URL to clone into containers.",
+          "scope": "application"
         },
         "artizo.dotfiles.installCommand": {
           "type": "string",
           "default": "",
-          "markdownDescription": "Command to run after cloning dotfiles. See [dotfiles.github.io](https://dotfiles.github.io/) for background and examples."
+          "markdownDescription": "Command to run after cloning dotfiles. See [dotfiles.github.io](https://dotfiles.github.io/) for background and examples.",
+          "scope": "application"
         },
         "artizo.dotfiles.targetPath": {
           "type": "string",
           "default": "~/dotfiles",
-          "description": "Target path for dotfiles inside the container."
+          "description": "Target path for dotfiles inside the container.",
+          "scope": "application"
         },
         "artizo.dockerPath": {
           "type": "string",
           "default": "docker",
-          "description": "Path to the Docker executable. Used unless wslc wins the runtime gate (Windows + artizo.useWslcIfInstalled + wslc present)."
+          "description": "Path to the Docker executable. Used unless wslc wins the runtime gate (Windows + artizo.useWslcIfInstalled + wslc present).",
+          "scope": "application"
         },
         "artizo.wslcPath": {
           "type": "string",
           "default": "wslc",
-          "description": "Path to the wslc (WSL Containers CLI) executable. Probed on Windows when artizo.useWslcIfInstalled is true."
+          "description": "Path to the wslc (WSL Containers CLI) executable. Probed on Windows when artizo.useWslcIfInstalled is true.",
+          "scope": "application"
         },
         "artizo.useWslcIfInstalled": {
           "type": "boolean",
           "default": false,
-          "description": "Opt-in: prefer wslc over Docker for devcontainer provisioning on Windows. wslc has no Compose runtime and cannot bind-mount WSL host paths (e.g. docker-in-docker); uncheck for those projects."
+          "description": "Opt-in: prefer wslc over Docker for devcontainer provisioning on Windows. wslc has no Compose runtime and cannot bind-mount WSL host paths (e.g. docker-in-docker); uncheck for those projects.",
+          "scope": "application"
         },
         "artizo.sshPath": {
           "type": "string",
           "default": "",
-          "description": "Path to the ssh executable used for remote SSH tunnels and side-load. When empty, Artizo uses the Windows OpenSSH client if present, otherwise ssh from PATH."
+          "description": "Path to the ssh executable used for remote SSH tunnels and side-load. When empty, Artizo uses the Windows OpenSSH client if present, otherwise ssh from PATH.",
+          "scope": "application"
         },
         "artizo.askpass": {
           "type": "boolean",
@@ -527,6 +548,12 @@
           "default": false,
           "description": "Copy locally-installed extensions to the SSH remote host during setup. Opt in by enabling this setting."
         },
+        "artizo.forwardAuthToken": {
+          "type": "boolean",
+          "default": true,
+          "description": "Copy the local IDE sign-in token into containers on setup so the server inside can authenticate on its own. Currently applies to Kiro only. Disable to keep the token out of containers.",
+          "scope": "application"
+        },
         "artizo.serverDownload": {
           "type": "object",
           "default": {},
@@ -550,8 +577,8 @@
     "watch": "node esbuild.config.mjs --watch",
     "typecheck": "tsc --noEmit && tsc --noEmit --project tsconfig.test.json",
     "lint": "tsc --noEmit && tsc --noEmit --project tsconfig.test.json && eslint && knip && node scripts/guard-pkg.mjs",
-    "test": "vitest run --exclude test/integration/**",
-    "test:coverage": "vitest run --exclude test/integration/** --coverage",
+    "test": "vitest run --exclude \"test/integration/**\"",
+    "test:coverage": "vitest run --exclude \"test/integration/**\" --coverage",
     "test:integration": "vitest run test/integration/ --testTimeout=60000",
     "test:all": "vitest run",
     "package:kiro": "node scripts/build-vsix.mjs --target=kiro",

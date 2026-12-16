@@ -20,7 +20,7 @@ export interface AskpassHandle {
 /** Start an askpass server if enabled in config. Caller calls stop() on teardown. */
 export async function startAskpass(
   extensionPath: string,
-  opts?: { title?: string; modalPrompt?: boolean },
+  opts?: { title?: string; modalPrompt?: boolean; scope?: string },
 ): Promise<AskpassHandle | undefined> {
   const enabled = vscode.workspace
     .getConfiguration("artizo")
@@ -30,6 +30,7 @@ export async function startAskpass(
   const title = opts?.title;
   const modalPrompt = opts?.modalPrompt ?? false;
   const server = new AskpassServer(getLogger(), {
+    scope: opts?.scope,
     showPrompt: async (prompt, errorMessage) => {
       if (modalPrompt) {
         await vscode.window.showWarningMessage(

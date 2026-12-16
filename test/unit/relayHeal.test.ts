@@ -45,7 +45,24 @@ function makeFakeExecServer(opts: {
   ) => Promise<{ ok: true } | { ok: false }>;
 }): ExecServer {
   const spawnFn = vi.fn(async (command: string, args: string[]) => {
-    const scripted = opts.spawnImpl ? opts.spawnImpl(command, args) : {};
+    const scripted = (() => {
+      // The meta read is an ownership-checked `sh -c` script; tests script it
+      // as a `cat` call.
+      if (
+        command === "sh" &&
+        args[0] === "-c" &&
+        args[1].includes(".meta.json") &&
+        !args[1].includes("nohup")
+      ) {
+        return opts.spawnImpl ? opts.spawnImpl("cat", [args[1]]) : {};
+      }
+      if (command === "id") {
+        const r = opts.spawnImpl ? opts.spawnImpl("id", args) : {};
+        // Default: the remote user is uid 1000 unless a test scripts `id`.
+        return r.status === 0 && r.out ? r : { status: 0, out: "1000\n" };
+      }
+      return opts.spawnImpl ? opts.spawnImpl(command, args) : {};
+    })();
     const stdoutCbs: ((d: Uint8Array) => void)[] = [];
     const stderrCbs: ((d: Uint8Array) => void)[] = [];
     let exitResolve!: (e: { status: number; message?: string }) => void;
@@ -285,7 +302,7 @@ describe("healRelay", () => {
       (s) => s.cmd === "cat" && s.args[0].includes("meta.json"),
     );
     const wroteScript = spawned.some(
-      (s) => s.cmd === "sh" && s.args[1].includes("artizo-relay.mjs"),
+      (s) => s.cmd === "sh" && s.args[1].includes("relay.mjs"),
     );
     const spawnedRelay = spawned.some(
       (s) =>

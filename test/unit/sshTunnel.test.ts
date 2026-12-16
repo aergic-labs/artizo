@@ -123,9 +123,42 @@ describe("sshTunnel", () => {
         expect(args).toContain("ServerAliveInterval=15");
         expect(args).toContain("ServerAliveCountMax=4");
         expect(args).toContain("ExitOnForwardFailure=yes");
+        // `--` ends option parsing and the destination is the last arg.
+        const dashIdx = args.indexOf("--");
+        expect(dashIdx).toBeGreaterThan(-1);
+        expect(args[dashIdx + 1]).toBe("dev@34.136.190.14");
+        expect(args[args.length - 1]).toBe("dev@34.136.190.14");
       } finally {
         server.close();
       }
+    });
+
+    it("rejects an option-shaped host before spawning", async () => {
+      mockSpawn.mockClear();
+      const localPort = await pickFreePort();
+      await expect(
+        startSshTunnel({
+          sshHost: "-oProxyCommand=x",
+          sshUser: "dev",
+          remotePort: 9888,
+          localPort,
+        }),
+      ).rejects.toThrow(/Invalid SSH host/);
+      expect(mockSpawn).not.toHaveBeenCalled();
+    });
+
+    it("rejects an option-shaped user before spawning", async () => {
+      mockSpawn.mockClear();
+      const localPort = await pickFreePort();
+      await expect(
+        startSshTunnel({
+          sshHost: "example.com",
+          sshUser: "-oProxyCommand=x",
+          remotePort: 9888,
+          localPort,
+        }),
+      ).rejects.toThrow(/Invalid SSH user/);
+      expect(mockSpawn).not.toHaveBeenCalled();
     });
 
     it("throws if the local port never becomes listening", async () => {

@@ -104,6 +104,11 @@ describe("SshRemoteExec", () => {
       expect(binary).toBe("/usr/bin/ssh");
       expect(args).toContain("testuser@myhost");
       expect(args).toContain("uname -ms");
+      // `--` ends option parsing, then the destination, then the command.
+      const dashIdx = args.indexOf("--");
+      expect(dashIdx).toBeGreaterThan(-1);
+      expect(args[dashIdx + 1]).toBe("testuser@myhost");
+      expect(args[dashIdx + 2]).toBe("uname -ms");
     });
 
     it("writes stdin input and ends stdin", async () => {

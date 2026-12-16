@@ -222,9 +222,17 @@ try {
     fs.unlinkSync(path.join(stageDir, "dist", f));
   }
 
-  // Package
+  // Package. Run the repo's own vsce: `npx vsce` from the staging dir
+  // (outside the repo) has no node_modules to resolve and downloads a
+  // deprecated vsce.
+  const vsceBin = path.join(
+    root,
+    "node_modules",
+    ".bin",
+    process.platform === "win32" ? "vsce.cmd" : "vsce",
+  );
   execSync(
-    `npx vsce package --no-dependencies --allow-missing-repository --allow-star-activation -o ${outPath}`,
+    `"${vsceBin}" package --no-dependencies --allow-missing-repository --allow-star-activation -o "${outPath}"`,
     {
       cwd: stageDir,
       stdio: "inherit",

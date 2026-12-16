@@ -484,6 +484,35 @@ describe("serverManager", () => {
         );
       });
 
+      it("does not forward kiro auth files when artizo.forwardAuthToken is off", async () => {
+        mockReadKiroToken.mockReturnValue([
+          { path: ".aws/sso/cache/kiro-auth-token.json", content: '{"token":"mock"}' },
+        ]);
+        (vscodeMock.workspace.getConfiguration as any).mockImplementationOnce(
+          () => ({
+            get: (key: string, defaultValue: unknown) =>
+              key === "forwardAuthToken" ? false : defaultValue,
+          }),
+        );
+
+        setupExecFileResponses([
+          { probeFields: ["x86_64", TEST_PRODUCT_INFO.commit, "no", "no", "/usr/bin:/bin"] },
+          // installServer: finalize
+          { stdout: "" },
+        ]);
+
+        await manager.ensureInstalled("container1");
+
+        expect(mockRunSetup).toHaveBeenCalledWith(
+          "container1",
+          expect.any(String),
+          expect.any(String),
+          [],
+          expect.any(Buffer),
+          undefined,
+        );
+      });
+
       it("installs on arm64 when binary is not present", async () => {
         setupExecFileResponses([
           { probeFields: ["aarch64", TEST_PRODUCT_INFO.commit, "no", "no", "/usr/bin:/bin"] },

@@ -88,6 +88,17 @@ export async function activate(
     }),
   );
 
+  // Cached SSH passwords/passphrases survive restarts; drop them on demand.
+  context.subscriptions.push(
+    vscode.commands.registerCommand("artizo.clearAskpassCache", async () => {
+      await clearAllCached();
+      getLogger().info("[askpass] cached SSH passwords and passphrases cleared");
+      void vscode.window.showInformationMessage(
+        "Artizo: cached SSH passwords and passphrases cleared.",
+      );
+    }),
+  );
+
   getLogger().info(`${BRAND} activating...`);
   getLogger().info(`Extension path: ${context.extensionPath}`);
   getLogger().info(`Log file: ${path.join(context.logPath, "artizo.log")}`);

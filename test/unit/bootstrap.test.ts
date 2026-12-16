@@ -7,6 +7,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { gzipSync } from "node:zlib";
 
 vi.mock("../../src/utils/logger", () => ({
   getLogger: () => ({ info: vi.fn(), error: vi.fn(), debug: vi.fn(), trace: vi.fn(), warn: vi.fn() }),
@@ -21,6 +22,23 @@ vi.mock("vscode", () => ({
 }));
 
 import { parseHome, ContainerBootstrap } from "../../src/remote/bootstrap";
+
+/** A minimal valid server tarball (one file under a top-level dir). */
+function testTarball(): Buffer {
+  const data = Buffer.from("bin", "utf-8");
+  const h = Buffer.alloc(512);
+  h.write("top/node", 0, 100);
+  h.write("0000644\0", 100);
+  h.write("0000000\0", 108);
+  h.write("0000000\0", 116);
+  h.write(data.length.toString(8).padStart(11, "0") + "\0", 124);
+  h.fill(0x20, 148, 156);
+  h.write("0", 156);
+  h.write("ustar\0", 257);
+  h.write("00", 263);
+  const pad = (512 - (data.length % 512)) % 512;
+  return gzipSync(Buffer.concat([h, data, Buffer.alloc(pad), Buffer.alloc(1024)]));
+}
 
 function makeChild() {
   const c = new EventEmitter() as any;
@@ -100,8 +118,8 @@ describe("ContainerBootstrap methods", () => {
       const r: any = new EventEmitter();
       r.statusCode = 200;
       r.headers = {};
-      r.pipe = (dest: any) => dest.end();
       cb(r);
+      r.emit("data", testTarball());
       r.emit("end");
       return { on: vi.fn() };
     });
@@ -119,8 +137,8 @@ describe("ContainerBootstrap methods", () => {
       const r: any = new EventEmitter();
       r.statusCode = 200;
       r.headers = {};
-      r.pipe = (dest: any) => dest.end();
       cb(r);
+      r.emit("data", testTarball());
       r.emit("end");
       return { on: vi.fn() };
     });
@@ -138,10 +156,11 @@ describe("ContainerBootstrap methods", () => {
       r.statusCode = 200;
       r.headers = {};
       cb(r);
-      r.emit("data", Buffer.from("server-bytes"));
+      r.emit("data", tgz);
       r.emit("end");
       return { on: vi.fn() };
     });
+    const tgz = testTarball();
     const p = boot(s, f).runSetup(
       "c1",
       "https://x",
@@ -162,7 +181,7 @@ describe("ContainerBootstrap methods", () => {
     expect(c.stdin.write).toHaveBeenCalledWith(Buffer.from(".aws/sso/cache/k.json\n"));
     expect(c.stdin.write).toHaveBeenCalledWith(Buffer.from(`${b64}\n`));
     expect(c.stdin.write).toHaveBeenCalledWith(Buffer.from("\n"));
-    expect(c.stdin.write).toHaveBeenCalledWith(Buffer.from("server-bytes"));
+    expect(c.stdin.write).toHaveBeenCalledWith(tgz);
   });
 
   it("runSetup throws on non-zero exit", async () => {
@@ -173,8 +192,8 @@ describe("ContainerBootstrap methods", () => {
       const r: any = new EventEmitter();
       r.statusCode = 200;
       r.headers = {};
-      r.pipe = (dest: any) => dest.end();
       cb(r);
+      r.emit("data", testTarball());
       r.emit("end");
       return { on: vi.fn() };
     });
@@ -201,11 +220,12 @@ describe("ContainerBootstrap methods", () => {
         r.statusCode = 200;
         r.headers = {};
         cb(r);
-        r.emit("data", Buffer.from("server-bytes"));
+        r.emit("data", tgz);
         r.emit("end");
       }
       return { on: vi.fn() };
     });
+    const tgz = testTarball();
 
     const p = boot(s, f).runSetup("c1", "https://x", "/tmp/.kiro");
     c.stdout.emit("data", Buffer.from("HOME=/app\n"));
@@ -214,7 +234,7 @@ describe("ContainerBootstrap methods", () => {
     expect((await p).home).toBe("/app");
     expect(f).toHaveBeenCalledTimes(2);
     expect(f.mock.calls[1][0]).toBe("https://cdn.example/server.tar.gz");
-    expect(c.stdin.write).toHaveBeenCalledWith(Buffer.from("server-bytes"));
+    expect(c.stdin.write).toHaveBeenCalledWith(tgz);
   });
 
   it("runSetup rejects on an HTTP error status", async () => {

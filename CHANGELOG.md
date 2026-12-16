@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.11.8
+
+### Added
+
+- `artizo.forwardAuthToken` (default on): turn it off to stop copying the IDE sign-in token into containers on setup. Kiro only for now.
+- Command `Artizo: Clear Cached SSH Passwords and Passphrases`.
+
+### Changed
+
+- `artizo.sshPath`, `dockerPath`, `wslcPath`, `useWslcIfInstalled`, `dotfiles.repository`, `dotfiles.installCommand`, and `dotfiles.targetPath` are application-scoped now; workspace values are ignored. Move them to user settings if you set them per project.
+- `copyGitConfig`, `fileLog`, the askpass settings, and `remote.ssh.mirrorExtensions` are restricted until you trust the workspace, and artizo no longer loads in virtual workspaces.
+- Host passwords are cached per destination, and a key passphrase prompt only counts when it is the whole prompt.
+- The relay daemon keeps its script, pid, meta, and log in `/tmp/artizo-<uid>` (0700). Heal refuses a dir or meta file the user doesn't own.
+- Server tarballs with links, or entries that escape the install dir, are rejected before extraction.
+- Downloads and checksum fetches require https outside loopback; the no-checksum log line no longer claims HTTPS-only protection.
+
+### Fixed
+
+- A host or user starting with `-` was read as an ssh option. Rejected when decoding an SSH authority and again before spawn, and `--` ends option parsing before the destination.
+- Packaging runs the repo's vsce (npx pulled a deprecated one).
+- Symlinks in the extension tar were written as hardlinks (typeflag 1) and GNU tar failed on them; now typeflag 2.
+- `npm test` works from a POSIX shell: the integration-exclude glob is quoted.
+- `npm audit fix`; audit clean.
+
 ## 0.11.7
 
 ### Changed

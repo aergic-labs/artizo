@@ -33,6 +33,7 @@ import * as path from "node:path";
 import * as os from "node:os";
 import { getLogger } from "../utils/logger";
 import { tcpRelayScript } from "../utils/dockerUtils";
+import { InvalidSshTargetError, validateSshTarget } from "../ssh/target";
 
 /** Info needed by the Windows-side resolver to start the ssh -L tunnel. */
 export interface ProxyAuthorityInfo {
@@ -107,6 +108,51 @@ export const IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 /** Max consecutive docker exec failures before daemon exits. */
 export const MAX_CONSECUTIVE_FAILURES = 5;
 
+/** Private per-user directory for relay files on the SSH host. */
+export function relayBaseDir(uid: number): string {
+  return `/tmp/artizo-${uid}`;
+}
+
+/** File-name-safe container id fragment. */
+export function relayFileStem(containerId: string): string {
+  return containerId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64);
+}
+
+/**
+ * Create the relay directory if needed, and refuse one that is not a real
+ * 0700 directory owned by this user: another local user must not be able to
+ * place or swap files in it.
+ */
+export function ensureRelayDir(dir: string): void {
+  try {
+    fs.mkdirSync(dir, { mode: 0o700 });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+  }
+  const st = fs.lstatSync(dir);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`Relay dir ${dir} is not a directory`);
+  }
+  // The relay runs on POSIX SSH hosts; Windows only sees this in tests.
+  if (process.platform === "win32") return;
+  if ((st.mode & 0o777) !== 0o700) {
+    throw new Error(`Relay dir ${dir} must be mode 0700`);
+  }
+  if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+    throw new Error(`Relay dir ${dir} is owned by another user`);
+  }
+}
+
+/** Write the relay script with exclusive create; never follows a symlink. */
+export function writeRelayScript(scriptPath: string, script: string): void {
+  try {
+    fs.unlinkSync(scriptPath);
+  } catch {
+    /* not there */
+  }
+  fs.writeFileSync(scriptPath, script, { mode: 0o700, flag: "wx" });
+}
+
 /**
  * Start the relay daemon on the SSH host.
  *
@@ -144,9 +190,13 @@ export async function startRelayDaemon(params: {
   } = params;
   const log = getLogger();
 
-  const scriptPath = path.join(os.tmpdir(), "artizo-relay.mjs");
-  const pidFile = path.join(os.tmpdir(), `artizo-relay-${containerId}.pid`);
-  const metaFile = path.join(os.tmpdir(), `artizo-relay-${containerId}.meta.json`);
+  const uid = typeof process.getuid === "function" ? process.getuid() : 0;
+  const baseDir = relayBaseDir(uid);
+  ensureRelayDir(baseDir);
+  const stem = relayFileStem(containerId);
+  const scriptPath = path.join(baseDir, "relay.mjs");
+  const pidFile = path.join(baseDir, `relay-${stem}.pid`);
+  const metaFile = path.join(baseDir, `relay-${stem}.meta.json`);
 
   // Clean up stale PID file from a prior run. The meta file is intentionally
   // left in place: if a prior daemon is dead, its PID file is gone but the
@@ -178,7 +228,7 @@ export async function startRelayDaemon(params: {
     idleTimeoutMs: IDLE_TIMEOUT_MS,
     maxFailures: MAX_CONSECUTIVE_FAILURES,
   });
-  fs.writeFileSync(scriptPath, script, { mode: 0o755 });
+  writeRelayScript(scriptPath, script);
   log.info(`[relay] wrote relay script to ${scriptPath}`);
 
   // Pre-spawn diagnostics: confirm the node binary we're about to invoke
@@ -193,10 +243,10 @@ export async function startRelayDaemon(params: {
     );
   }
   try {
-    fs.accessSync(os.tmpdir(), fs.constants.W_OK);
+    fs.accessSync(baseDir, fs.constants.W_OK);
   } catch (tmpErr) {
     log.info(
-      `[relay] tmpdir ACCESS FAILED: ${os.tmpdir()} -> ${tmpErr instanceof Error ? tmpErr.message : String(tmpErr)}`,
+      `[relay] relay dir ACCESS FAILED: ${baseDir} -> ${tmpErr instanceof Error ? tmpErr.message : String(tmpErr)}`,
     );
   }
 
@@ -215,7 +265,7 @@ export async function startRelayDaemon(params: {
   const child = spawn(process.execPath, [scriptPath], {
     detached: true,
     stdio: "ignore",
-    cwd: os.tmpdir(),
+    cwd: baseDir,
   });
   child.on("error", (err: Error) => {
     spawnError = err;
@@ -295,11 +345,15 @@ export function decodeSshAuthority(
           typeof parsed.port === "number" && parsed.port > 0
             ? parsed.port
             : 22;
+        validateSshTarget({ host: parsed.hostName, user: sshUser, port: sshPort });
         return { sshHost: parsed.hostName, sshUser, sshPort };
       }
       return undefined;
     }
-  } catch {
+  } catch (err) {
+    // A decoded payload with an ssh-shaped option in host or user is not
+    // "not hex JSON"; reject it instead of falling through to the plain form.
+    if (err instanceof InvalidSshTargetError) throw err;
     // Not hex-JSON; fall through to the plain form.
   }
 
@@ -321,7 +375,10 @@ export function decodeSshAuthority(
     const portStr = hostPart.substring(colonIdx + 1);
     if (/^\d+$/.test(portStr)) sshPort = Number(portStr);
   }
-  if (sshHost) return { sshHost, sshUser, sshPort };
+  if (sshHost) {
+    validateSshTarget({ host: sshHost, user: sshUser, port: sshPort });
+    return { sshHost, sshUser, sshPort };
+  }
 
   return undefined;
 }
@@ -451,7 +508,7 @@ function cleanup() {
 }
 
 // Write PID file.
-fs.writeFileSync(PID_FILE, String(process.pid));
+fs.writeFileSync(PID_FILE, String(process.pid), { mode: 0o600 });
 
 const server = net.createServer({ pauseOnConnect: true }, (socket) => {
   consecutiveFailures = 0; // connection arrived, reset failure count
@@ -522,7 +579,9 @@ server.listen(0, "127.0.0.1", () => {
       containerPort: CONTAINER_PORT,
       installPath: INSTALL_PATH,
     }),
+    { mode: 0o600 },
   );
+  try { fs.chmodSync(META_FILE, 0o600); } catch {}
   console.log("[relay] listening on 127.0.0.1:" + port);
   resetIdleTimer();
 });

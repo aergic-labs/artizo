@@ -8,7 +8,7 @@
     "scripts/**"
   ],
   "ignoreBinaries": ["ssh-keygen"],
-  "ignoreDependencies": ["ovsx", "upng-js", "yazl"],
+  "ignoreDependencies": ["ovsx", "upng-js", "yazl", "@vscode/vsce"],
   "ignoreExportsUsedInFile": {
     "interface": true,
     "type": true,

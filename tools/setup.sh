@@ -38,7 +38,7 @@ if [ -n "${ARTIZO_AUTH_FILES_STDIN}" ]; then
 fi
 
 # 3. Extract server tarball (piped via stdin)
-mkdir -p "${SERVER_ROOT}/bin"
+mkdir -p -m 700 "${SERVER_ROOT}/bin"
 gzip -d | tar -xC "${SERVER_ROOT}" --strip-components=1
 
 # 4. Relay deployed as file during bootstrap, verify it exists

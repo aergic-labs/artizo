@@ -39,6 +39,7 @@ import * as os from "node:os";
 import * as vscode from "vscode";
 import { getLogger } from "../utils/logger";
 import { stateDir } from "../common/appDirs";
+import { validateSshTarget } from "../ssh/target";
 import { SleepDetector } from "../health/sleepDetector";
 import {
   batchModeArgs,
@@ -153,6 +154,7 @@ export async function startSshTunnel(params: {
 }): Promise<TunnelInfo> {
   const { sshHost, sshUser, remotePort, localPort, askpass } = params;
   const sshPort = params.sshPort ?? 22;
+  validateSshTarget({ host: sshHost, user: sshUser, port: sshPort });
   const log = getLogger();
 
   const sshBinary = resolveSshBinary();
@@ -172,7 +174,9 @@ export async function startSshTunnel(params: {
     ...batchModeArgs(!!askpass),
   ];
   if (sshPort !== 22) args.push("-p", String(sshPort));
-  args.push(`${sshUser}@${sshHost}`, "-N", "-E", logPath, "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", "-o", "ExitOnForwardFailure=yes", "-o", "TCPKeepAlive=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=accept-new");
+  args.push("-N", "-E", logPath, "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", "-o", "ExitOnForwardFailure=yes", "-o", "TCPKeepAlive=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=accept-new");
+  // `--` ends option parsing; everything after it is the destination.
+  args.push("--", `${sshUser}@${sshHost}`);
 
   log.info(`[tunnel] spawning: ${sshBinary} ${args.join(" ")}`);
 

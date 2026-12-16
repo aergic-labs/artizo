@@ -11,6 +11,7 @@
 import * as vscode from "vscode";
 import * as net from "node:net";
 import { decodeAuthority } from "../utils/uriUtils";
+import { validateSshTarget } from "../ssh/target";
 import {
   dockerInspect,
   type ContainerInfo,
@@ -21,7 +22,11 @@ import {
 } from "../utils/dockerUtils";
 import { getDockerPath } from "../docker/execPolicy.js";
 import type { IServerManager } from "./serverManager";
-import type { ProxyAuthorityInfo } from "./containerProxy";
+import {
+  relayBaseDir,
+  relayFileStem,
+  type ProxyAuthorityInfo,
+} from "./containerProxy";
 import {
   startManagedSshTunnel,
   resolveSshBinary,
@@ -509,6 +514,7 @@ export class RemoteAuthorityResolver {
         ? await startAskpass(this.extensionPath, {
             title: `Artizo: SSH password for ${proxy.sshHost}`,
             modalPrompt: true,
+            scope: `${proxy.sshUser}@${proxy.sshHost}:${proxy.sshPort}`,
           })
         : undefined;
       try {
@@ -1178,8 +1184,23 @@ async function sshReadRelayMeta(
   | { port: number; hostNodePath: string; containerPort?: number; installPath?: string }
   | undefined
 > {
-  const metaFile = `/tmp/artizo-relay-${containerId}.meta.json`;
-  const result = await sshExec(target, `cat ${shQuote(metaFile)}`, log);
+  const uidRes = await sshExec(target, "id -u", log);
+  const uid = uidRes.status === 0 ? parseInt(uidRes.stdout.trim(), 10) : NaN;
+  if (!Number.isInteger(uid) || uid < 0) return undefined;
+  const base = relayBaseDir(uid);
+  const metaFile = `${base}/relay-${relayFileStem(containerId)}.meta.json`;
+  // Only read a plain 0600 meta file inside a plain 0700 dir owned by the
+  // remote user; anything else is not ours.
+  const check = [
+    `d=${shQuote(base)}`,
+    `f=${shQuote(metaFile)}`,
+    `[ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ] || exit 1`,
+    `[ "$(ls -ld "$d" | cut -c1-10)" = "drwx------" ] || exit 1`,
+    `[ -f "$f" ] && [ ! -L "$f" ] && [ -O "$f" ] || exit 1`,
+    `[ "$(ls -l "$f" | cut -c1-10)" = "-rw-------" ] || exit 1`,
+    `cat "$f"`,
+  ].join("\n");
+  const result = await sshExec(target, check, log);
   if (result.status !== 0 || !result.stdout.trim()) return undefined;
   try {
     const parsed = JSON.parse(result.stdout) as {
@@ -1191,6 +1212,7 @@ async function sshReadRelayMeta(
     if (typeof parsed.nodePath !== "string" || !parsed.nodePath.trim()) {
       return undefined;
     }
+    if (!parsed.nodePath.trim().startsWith("/")) return undefined;
     const port = Number(parsed.port);
     if (!Number.isFinite(port) || port <= 0) return undefined;
     const containerPort =
@@ -1319,6 +1341,9 @@ function tryParseProxyPayload(id: string): ProxyAuthorityInfo | undefined {
     typeof parsed.sshPort === "number" && parsed.sshPort > 0
       ? parsed.sshPort
       : 22;
+  // Reject a host, user, or port ssh would read as an option before it can
+  // reach the tunnel or the exec path.
+  validateSshTarget({ host: parsed.sshHost, user: parsed.sshUser, port: sshPort });
   // hostWorkspacePath + sshAuthority are optional (added later).
   const hostWorkspacePath =
     typeof parsed.hostWorkspacePath === "string"

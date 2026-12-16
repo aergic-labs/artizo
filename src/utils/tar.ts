@@ -49,7 +49,9 @@ export function createTar(entries: TarEntry[]): Buffer {
     const size = type === "file" ? content.length : 0;
     header.write(oct(size, 11), 124, 12, "utf-8"); // size
     header.write(oct(Math.floor(Date.now() / 1000), 11), 136, 12, "utf-8"); // mtime
-    const typeflag = type === "file" ? "0" : type === "dir" ? "5" : "1";
+    // 0 file, 5 dir, 2 symlink ("1" is hardlink; GNU tar made a hardlink of
+    // the target, failing when it did not exist yet).
+    const typeflag = type === "file" ? "0" : type === "dir" ? "5" : "2";
     header.write(typeflag, 156, 1, "utf-8"); // typeflag
     if (type === "symlink" && entry.linkTarget) {
       header.write(entry.linkTarget.slice(0, 100), 157, 100, "utf-8"); // linkname

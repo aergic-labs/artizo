@@ -21,6 +21,8 @@ import * as path from "node:path";
 import type { ExecServer } from "./execServerBridge";
 import {
   buildRelayScript,
+  relayBaseDir,
+  relayFileStem,
   IDLE_TIMEOUT_MS,
   MAX_CONSECUTIVE_FAILURES,
 } from "./containerProxy";
@@ -63,7 +65,16 @@ export interface RelayMeta {
 
 type LogFn = (msg: string) => void;
 
-const REMOTE_TMP = "/tmp";
+/** Remote user id on the SSH host; relay files live in /tmp/artizo-<uid>. */
+async function remoteUid(
+  execServer: ExecServer,
+  log: LogFn,
+): Promise<number | undefined> {
+  const r = await remoteExec(execServer, "id", ["-u"], log);
+  if (r.status !== 0) return undefined;
+  const uid = parseInt(r.stdout.trim(), 10);
+  return Number.isInteger(uid) && uid >= 0 ? uid : undefined;
+}
 
 /** Run a command on the SSH host via ExecServer spawn; capture stdout. */
 async function remoteExec(
@@ -102,9 +113,25 @@ export async function readRelayMeta(
   execServer: ExecServer,
   containerId: string,
   log: LogFn,
+  uid?: number,
 ): Promise<RelayMeta | undefined> {
-  const metaFile = `${REMOTE_TMP}/artizo-relay-${containerId}.meta.json`;
-  const meta = await remoteExec(execServer, "cat", [metaFile], log);
+  const id = uid ?? (await remoteUid(execServer, log));
+  if (id === undefined) return undefined;
+  const base = relayBaseDir(id);
+  const metaFile = `${base}/relay-${relayFileStem(containerId)}.meta.json`;
+  // Verify the directory is a plain 0700 dir owned by the remote user and
+  // the meta file is a plain 0600 file owned by them, then print it. One
+  // round trip; anything else is not our file.
+  const check = [
+    `d=${shQuote(base)}`,
+    `f=${shQuote(metaFile)}`,
+    `[ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ] || exit 1`,
+    `[ "$(ls -ld "$d" | cut -c1-10)" = "drwx------" ] || exit 1`,
+    `[ -f "$f" ] && [ ! -L "$f" ] && [ -O "$f" ] || exit 1`,
+    `[ "$(ls -l "$f" | cut -c1-10)" = "-rw-------" ] || exit 1`,
+    `cat "$f"`,
+  ].join("\n");
+  const meta = await remoteExec(execServer, "sh", ["-c", check], log);
   if (meta.status !== 0 || !meta.stdout.trim()) return undefined;
   try {
     const parsed = JSON.parse(meta.stdout) as {
@@ -116,6 +143,9 @@ export async function readRelayMeta(
     if (typeof parsed.nodePath !== "string" || !parsed.nodePath.trim()) {
       return undefined;
     }
+    // The daemon records an absolute host node path; anything else is not
+    // a binary we are willing to exec.
+    if (!parsed.nodePath.trim().startsWith("/")) return undefined;
     const port = Number(parsed.port);
     if (!Number.isFinite(port) || port <= 0) return undefined;
     const containerPort =
@@ -215,14 +245,23 @@ export async function healRelay(
   //    port and install path. The SSH host's bundled node is NOT on PATH, so
   //    bare `node` fails. If the meta file is missing or unparseable we error
   //    clearly instead of guessing.
-  const scriptPath = `${REMOTE_TMP}/artizo-relay.mjs`;
-  const pidFile = `${REMOTE_TMP}/artizo-relay-${containerId}.pid`;
-  const metaFile = `${REMOTE_TMP}/artizo-relay-${containerId}.meta.json`;
+  const uid = await remoteUid(execServer, log);
+  if (uid === undefined) {
+    return {
+      kind: "error",
+      message: "Cannot determine the SSH host user id; cannot heal the relay.",
+    };
+  }
+  const baseDir = relayBaseDir(uid);
+  const stem = relayFileStem(containerId);
+  const scriptPath = `${baseDir}/relay.mjs`;
+  const pidFile = `${baseDir}/relay-${stem}.pid`;
+  const metaFile = `${baseDir}/relay-${stem}.meta.json`;
 
   // Read nodePath from the meta file. Required: the SSH host has no `node` on
   // PATH, and `<installPath>/node` is a container path that doesn't exist on
   // the host. No fallback.
-  const meta = await readRelayMeta(execServer, containerId, log);
+  const meta = await readRelayMeta(execServer, containerId, log, uid);
   if (!meta) {
     return {
       kind: "error",
@@ -268,7 +307,7 @@ export async function healRelay(
   }
   const writeProc = (await execServer.spawn("sh", [
     "-c",
-    `cat > ${shQuote(scriptPath)} && chmod +x ${shQuote(scriptPath)}`,
+    `cat > ${shQuote(scriptPath)} && chmod 700 ${shQuote(scriptPath)}`,
   ])) as {
     stdin: { write(data: Uint8Array): void; end(): void };
     stderr: { onDidReceiveMessage(cb: (d: Uint8Array) => void): void };
@@ -300,7 +339,7 @@ export async function healRelay(
   //    the dead one (meta content would be identical, so a content compare
   //    would never fire).
   const pollTicks = Math.max(10, Math.floor(metaFileTimeoutMs / 100));
-  const marker = `${REMOTE_TMP}/artizo-relay-heal-marker.${Date.now()}.${Math.random().toString(36).slice(2)}`;
+  const marker = `${baseDir}/heal-marker.${Date.now()}.${Math.random().toString(36).slice(2)}`;
   // Build the spawn command as a single string. Use newlines instead of `;`
   // between the backgrounded nohup and the marker creation: `&;` is a syntax
   // error in dash (which is /usr/bin/sh on Ubuntu), and the apex's ExecServer
@@ -308,7 +347,7 @@ export async function healRelay(
   // works in both bash and dash.
   const spawnCmd = [
     `rm -f ${shQuote(pidFile)}`,
-    `nohup ${shQuote(hostNodePath)} ${shQuote(scriptPath)} >${shQuote(`${REMOTE_TMP}/artizo-relay.log`)} 2>&1 &`,
+    `nohup ${shQuote(hostNodePath)} ${shQuote(scriptPath)} >${shQuote(`${baseDir}/relay.log`)} 2>&1 &`,
     `: > ${shQuote(marker)}`,
     `for i in $(seq 1 ${pollTicks}); do`,
     `  [ ${shQuote(metaFile)} -nt ${shQuote(marker)} ] && cat ${shQuote(metaFile)} && rm -f ${shQuote(marker)} && exit 0`,

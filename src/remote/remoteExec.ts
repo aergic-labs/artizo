@@ -10,6 +10,7 @@ import * as vscode from "vscode";
 import { getLogger } from "../utils/logger";
 import { resolveSshBinary } from "./sshTunnel";
 import { decodeSshAuthority } from "./containerProxy";
+import { validateSshTarget } from "../ssh/target";
 import {
   batchModeArgs,
   sshEnvForAskpass,
@@ -43,6 +44,11 @@ export class SshRemoteExec implements RemoteExec {
     if (!ssh) {
       throw new Error(`Cannot decode SSH authority: ${authority}`);
     }
+    validateSshTarget({
+      host: ssh.sshHost,
+      user: ssh.sshUser,
+      port: ssh.sshPort,
+    });
     this.sshBinary = resolveSshBinary();
     this.target = `${ssh.sshUser}@${ssh.sshHost}`;
     this.sshPort = ssh.sshPort;
@@ -69,7 +75,7 @@ export class SshRemoteExec implements RemoteExec {
     return new Promise((resolve, reject) => {
       const proc = spawn(
         this.sshBinary,
-        [...batchModeArgs(!!this.askpass), ...this.targetArgs(), this.target, cmd],
+        [...batchModeArgs(!!this.askpass), ...this.targetArgs(), "--", this.target, cmd],
         {
           stdio: [stdinInput !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
           env: sshEnvForAskpass(this.askpass),
@@ -105,7 +111,7 @@ export class SshRemoteExec implements RemoteExec {
     await new Promise<void>((resolve, reject) => {
       const proc = spawn(
         this.sshBinary,
-        [...batchModeArgs(!!this.askpass), ...this.targetArgs(), this.target, cmd],
+        [...batchModeArgs(!!this.askpass), ...this.targetArgs(), "--", this.target, cmd],
         {
           stdio: ["pipe", "pipe", "pipe"],
           env: sshEnvForAskpass(this.askpass),
@@ -293,6 +299,9 @@ export async function getRemoteExec(
   const askpass = await startAskpass(extensionPath, {
     title: opts?.title ?? askpassTitle,
     modalPrompt: opts?.modalPrompt ?? true,
+    scope: sshInfo
+      ? `${sshInfo.sshUser}@${sshInfo.sshHost}:${sshInfo.sshPort}`
+      : undefined,
   });
   return { exec: new SshRemoteExec(authority, askpass), askpass };
 }

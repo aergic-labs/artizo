@@ -683,6 +683,16 @@ describe("RemoteAuthorityResolver - State 4 proxy path", () => {
         out = `${opts.containerId ?? ""}\n`;
       } else if (command === "docker" && args[0] === "inspect") {
         out = "{}";
+      } else if (command === "id" && args[0] === "-u") {
+        out = "1000\n";
+      } else if (
+        command === "sh" &&
+        args[0] === "-c" &&
+        args[1].includes(".meta.json") &&
+        !args[1].includes("nohup")
+      ) {
+        if (opts.meta === undefined) status = 1;
+        else out = opts.meta;
       } else if (command === "cat") {
         if (opts.meta === undefined) status = 1;
         else out = opts.meta;
