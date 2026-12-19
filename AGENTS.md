@@ -73,6 +73,20 @@ Before committing (or when asked to validate fully):
   5. make check            - Lint + all tests (includes Docker integration)
 ```
 
+## CI and releases
+
+Trunk-based, PRs required. Branch from `main` for anything behavior-affecting.
+
+- Push a feature branch: `ci` runs check + build on Ubuntu, Node 22.20 and 24.
+- Open a PR to `main`: `pr` adds VSIX packaging (kiro + vscodium). Squash-merge titles
+  must be conventional commits.
+- Merge to `main`: `release` bumps from conventional commits since the last `v*`
+  tag (`feat` minor, `fix`/`perf` patch, `BREAKING` major, pre-1.0 minor), pushes
+  `chore(release): vX.Y.Z [skip ci]`, builds both VSIXs, publishes to Open VSX via
+  trusted publishing (OIDC), and creates the GitHub Release.
+- No direct pushes to `main` except emergency workflow fixes; no force-pushes.
+- A local GitHub admin token env var is available for API reads; never use in CI.
+
 ## Rules
 
 ### Coverage: use the script, not raw vitest
