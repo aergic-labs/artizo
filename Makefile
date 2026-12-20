@@ -20,8 +20,8 @@
 #   make build            esbuild bundle only (no VSIX)
 #   make package          Build supported VSIX files (kiro, vscodium)
 #   make package-kiro     Build a single VSIX for Kiro
-#   make release VERSION=x.y.z   Bump version, check, package, tag
-#   make publish          Publish all VSIX files to Open VSX
+#   make release-manual   Emergency release: stamp, check, package, commit, tag
+#   make publish-manual   Publish all VSIX files to Open VSX
 #   make vscodium-versions  Refresh bundled VSCodium release list
 #   make sync-shared     Copy shared files from ../zygos
 #   make clean            Remove build artifacts (safe, no re-setup needed)
@@ -37,7 +37,7 @@
 #   OVSX_PAT environment variable (Personal Access Token from open-vsx.org)
 #   Publisher namespace claimed on Open VSX (one-time setup)
 
-.PHONY: setup check lint typecheck test test-all test-coverage coverage build package package-kiro package-vscodium release publish clean distclean sync-shared vscodium-versions
+.PHONY: setup check lint typecheck test test-all test-coverage coverage build package package-kiro package-vscodium release-manual publish-manual clean distclean sync-shared vscodium-versions
 
 # ── Sentinel files ─────────────────────────────────────────────
 
@@ -161,22 +161,23 @@ package-vscodium: $(NODE_MODULES) $(VENDOR_CLI) $(VENDOR_NM) check-shared-drift
 	npm run package:vscodium
 
 # ── Release ────────────────────────────────────────────────────
+#
+# Emergency only: CI (.github/workflows/release.yml) cuts releases from
+# conventional commits plus the changelog. Same script, run by hand.
 
-release:
-	@test -n "$(VERSION)" || (echo "Usage: make release VERSION=x.y.z" && exit 1)
-	@echo "=== Releasing version $(VERSION) ==="
-	npm version $(VERSION) --no-git-tag-version
+release-manual:
+	@echo "=== Manual release (emergency path) ==="
+	node scripts/release.mjs
 	$(MAKE) check
 	$(MAKE) package
-	git add package.json package-lock.json
-	git commit -m "Release $(VERSION)"
-	git tag "v$(VERSION)"
-	@echo "=== Release $(VERSION) ready ==="
-	@echo "Next: git push --follow-tags, then make publish"
+	git add package.json package-lock.json CHANGELOG.md
+	git commit -m "chore(release): v$$(node -p "require('./package.json').version") [skip ci]"
+	git tag "v$$(node -p "require('./package.json').version")"
+	@echo "Next: git push --follow-tags, then make publish-manual"
 
 # ── Publish ────────────────────────────────────────────────────
 
-publish: package
+publish-manual: package
 	@test -n "$$OVSX_PAT" || (echo "Set OVSX_PAT environment variable" && exit 1)
 	npx ovsx publish artizo-kiro-*.vsix
 	npx ovsx publish artizo-vscodium-*.vsix
