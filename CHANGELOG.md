@@ -1,6 +1,8 @@
 # Changelog
 
-## 0.11.8
+## [Unreleased]
+
+## [0.11.8] - 2026-12-15
 
 ### Added
 
@@ -24,7 +26,7 @@
 - `npm test` works from a POSIX shell: the integration-exclude glob is quoted.
 - `npm audit fix`; audit clean.
 
-## 0.11.7
+## [0.11.7] - 2026-11-20
 
 ### Changed
 
@@ -33,7 +35,7 @@
 - Attached containers are remembered by name instead of id, so re-attaching to the same workspace works after the container is replaced (#22).
 - Docs and comments: removed the remaining em-dashes.
 
-## 0.11.6
+## [0.11.6] - 2026-11-17
 
 ### Fixed
 
@@ -42,7 +44,7 @@
 - Download progress no longer reports 100% twice.
 - Raised the vitest hook timeout to 30s.
 
-## 0.11.5
+## [0.11.5] - 2026-11-08
 
 ### Added
 
@@ -54,7 +56,7 @@
 - Activation and `getHostWorkspaceFolder` no longer log the `artizo-container` authority, which carries the devcontainer REH server's `connectionToken`.
 - Show Container Logs streams `docker logs -f` into an Output channel on the apex side, instead of opening a terminal. Works in every state, including State 4 (apex -> SSH -> devcontainer). Reopening logs for the same container replaces the prior stream.
 
-## 0.11.4
+## [0.11.4] - 2026-11-06
 
 ### Fixed
 
@@ -64,14 +66,14 @@
 - Open VSX listing descriptions now name the supported IDEs (Kiro build; VSCodium build lists VSCodium, code-oss, Trae, Devin, Antigravity, Qoder, IBM Bob).
 - VSIX ships `README.md` (uppercase) to match marketplace convention and the zygos build.
 
-## 0.11.3
+## [0.11.3] - 2026-11-02
 
 ### Fixed
 
 - Port commands are now registered in the attached window, where `resolve()` never runs, so `Artizo: Forward a Port` works instead of reporting `command not found`.
 - Forwarding now reports the mapping on success and the error on failure; listener and relay failures are logged.
 
-## 0.11.2
+## [0.11.2] - 2026-11-02
 
 ### Fixed
 
@@ -80,13 +82,13 @@
 - Provision failures now include the underlying message, stack, and docker cmd/cmdOutput/stderr/stdout instead of the generic setup text.
 - User lifecycle hooks no longer block attach: build/start skip them and attach runs them in the background.
 
-## 0.11.1
+## [0.11.1] - 2026-11-01
 
 ### Fixed
 
 - Add missing `ibm bob` keyword to the vscodium VSIX so it surfaces in IBM Bob marketplace searches.
 
-## 0.11.0
+## [0.11.0] - 2026-11-01
 
 ### Added
 
@@ -104,7 +106,7 @@
 
 - Bumped `follow-redirects`, `minimatch`, and `glob` via npm overrides to clear advisories (GHSA-mrwp-f3q8-3g9p, GHSA-g3hv-75wg-m249, GHSA-3g3m-2fjr-6pw4).
 
-## 0.10.1
+## [0.10.1] - 2026-10-30
 
 ### Fixed
 
@@ -113,7 +115,7 @@
 - `checkDockerAvailable()` no longer takes a captured path arg.
 - Bumped `qs` to 6.17.1 to clear a moderate DoS advisory (transitive via `@vscode/vsce`, build-only).
 
-## 0.10.0
+## [0.10.0] - 2026-10-30
 
 ### Added
 
@@ -133,7 +135,7 @@
 - wslc mount parsing: vendored `convertMountToVolume`/`parseMount` now split on `,` and `;`, so `;`-separated mounts and multi-mount dedup work.
 - Command-abort UX: canceling a prompt (clone-in-volume, create-volume, clean-up-containers) logs `Cancelled.` instead of `Done.`
 
-## 0.9.0
+## [0.9.0] - 2026-10-26
 
 ### Added
 
@@ -153,7 +155,7 @@
 - `scripts/download-busybox.mjs` retries `writeFile` on Windows AV (Defender) transient locks (`UNKNOWN`/`EBUSY`/`EPERM`/`EACCES`) with backoff. A scan on a freshly-written busybox binary used to fail the package build.
 - Sidebar webview no longer flashes empty/unstyled on open. A `Loading…` placeholder covers the CSS-load and empty-state flashes; `app.js` swaps it for `#root` on first state message.
 
-## 0.8.10
+## [0.8.10] - 2026-10-22
 
 ### Fixed
 
@@ -165,7 +167,7 @@
 - Server install adoption now gates on the IDE commit: a stale install from a previous IDE version is never adopted (#17).
 - Server start prunes superseded `bin/<old-commit>/` dirs (24h age gate) after confirming the new server is up, so a persistent install root doesn't bloat across IDE upgrades without risking a concurrent window's fresh install (#17).
 
-## 0.8.9
+## [0.8.9] - 2026-10-22
 
 ### Fixed
 
@@ -173,7 +175,7 @@
 - Preserve exec bits on bundled VSIX binaries (#16).
 - Bump vite, follow-redirects, vitest, @vitest/mocker for dev-dep advisories.
 
-## 0.8.8
+## [0.8.8] - 2026-10-09
 
 ### Changed
 
@@ -183,19 +185,19 @@
 
 - Dev-dep advisories (6 high): `@vscode/vsce` bumped to 4.0.0 with `overrides` forcing ovsx's nested vsce to 4.0.0, pruning the secretlint/braces chain.
 
-## 0.8.7
+## [0.8.7] - 2026-09-22
 
 ### Fixed
 
 - `~` is now expanded in `artizo.sshPath` (e.g. `~/bin/ssh`).
 
-## 0.8.6
+## [0.8.6] - 2026-09-22
 
 ### Fixed
 
 - Extensions from `customizations.vscode.extensions` now install as application-scoped so they appear in every profile, not just the Default (#13).
 
-## 0.8.5
+## [0.8.5] - 2026-09-19
 
 ### Added
 
@@ -205,13 +207,13 @@
 
 - `${localEnv:...}` and friends now resolved across the whole config - `remoteEnv`, `workspaceFolder`, etc. - before reaching the server. Previously only `workspaceFolder` was substituted (#12).
 
-## 0.8.4
+## [0.8.4] - 2026-09-18
 
 ### Fixed
 
 - Probe output (container probe, ssh home probe) now anchors on a per-invocation nonce marker, so shell-init output can't corrupt the parsed fields.
 
-## 0.8.3
+## [0.8.3] - 2026-09-17
 
 ### Fixed
 
@@ -219,20 +221,20 @@
 - Dev-dep advisories: `vitest`/`@vitest/mocker` (GHSA-82fw-gwwq-j7x9) and `js-yaml` (GHSA-2883-xcg3-v3hh) via vitest 4→5 bump and transitive update.
 - Fixes for various lint warnings from the dep updates.
 
-## 0.8.2
+## [0.8.2] - 2026-09-03
 
 ### Fixed
 
 - Extensions from `customizations.vscode.extensions` never installed (#11): missing destination mkdir before tar extraction, Windows-apex tar modes producing non-traversable dirs, and PATH-probed tar instead of the bootstrapped busybox.
 - "Workspace does not exist" on reopen (#12): devcontainer variables in `workspaceFolder` are now resolved before building the remote window URI.
 
-## 0.8.1
+## [0.8.1] - 2026-08-24
 
 ### Fixed
 
 - Kiro AI assist updated to match changes in Kiro's agent API.
 
-## 0.8.0
+## [0.8.0] - 2026-08-23
 
 ### Added
 
@@ -256,7 +258,7 @@
 
 - Sidebar horizontal jitter when the scrollbar appears/disappears. `.panel` now uses `flex: 1; min-height: 0`.
 
-## 0.7.1
+## [0.7.1] - 2026-08-22
 
 ### Fixed
 
@@ -265,7 +267,7 @@
 - Reconnect now runs `postStartCommand` and `postAttachCommand` via the CLI's `launchProvision({expectExistingContainer: true})` instead of a bare `docker start`. Previously lifecycle hooks were silently skipped on reconnect (X11 display failures, etc.).
 - `resolveContainerById` path also runs lifecycle hooks (best-effort, non-blocking) before server install.
 
-## 0.7.0
+## [0.7.0] - 2026-08-21
 
 ### Added
 
@@ -297,12 +299,12 @@
 - Recent folders never populated (dead `globalState` store); replaced with `FolderHistoryManager`.
 - Stale upgrade notes removed from README and vendor templates.
 
-## 0.6.2
+## [0.6.2] - 2026-08-07
 
 - Patch transitive deps (brace-expansion, fast-uri)
 - Ignore `plans/` in eslint
 
-## 0.6.1
+## [0.6.1] - 2026-07-29
 
 ### Fixed
 
@@ -310,7 +312,7 @@
 - Added podman-specific unit tests covering the compat output to prevent future regression.
 - Extension install failures now log the underlying error per extension instead of just the count.
 
-## [0.6.0]
+## [0.6.0] - 2026-07-29
 
 ### Added
 
@@ -324,7 +326,7 @@
 
 - `tsconfig.json` adds `"types": ["node"]` for cacache type resolution.
 
-## [0.5.0]
+## [0.5.0] - 2026-07-26
 
 ### Added
 
@@ -378,7 +380,7 @@
 - SSH port from `ssh-remote+user@host:port` authorities was dropped; sideload, tunnel, and relay now pass `-p <port>`.
 - Webview command execution allowlist added.
 
-## 0.4.3
+## [0.4.3] - 2026-07-22
 
 - Fix `updateUID.Dockerfile` missing from VSIX causing container
  provisioning to fail when `updateRemoteUserUID` runs; restructure
@@ -386,13 +388,13 @@
  `path.join(__dirname, '..', '..')` resolves to the extension root
  and finds `scripts/updateUID.Dockerfile`
 
-## 0.4.2
+## [0.4.2] - 2026-07-16
 
 - Fix `updateRemoteUserUID` being ignored in devcontainer.json by
  defaulting `updateRemoteUserUIDDefault` to `on` instead of `never`
 - Minor doc/build fixes (Makefile wording, VSIX ignores)
 
-## 0.4.1
+## [0.4.1] - 2026-07-16
 
 - Install REH server to `bin/<reh-commit>/` using the tarball's
  product.json commit, not the IDE's
@@ -402,7 +404,7 @@
 - Separate build terminal creation from logger init
 - Skip README.md at VSIX copy stage to avoid case-collision
 
-## 0.4.0
+## [0.4.0] - 2026-07-11
 
 - ExecServer bridge replaces ssh -L tunnel when zygos is the
  resolver, eliminating the second SSH auth and password prompt
@@ -415,7 +417,7 @@
 - Downgrade getServerInstallRoot log to debug
 - Fix socket resume race in bridge
 
-## 0.3.0
+## [0.3.0] - 2026-07-02
 
 - SSH remote support: open folders on a remote SSH host and run
 devcontainers from there. Artizo installs itself onto the remote
@@ -432,14 +434,14 @@ in progress"
 - Internal: removed CommunicationBridge singleton, split sidebar
 provider into focused pieces, dead code cleanup
 
-## 0.2.0
+## [0.2.0] - 2026-06-14
 
 - Add support for VSCodium
 - AI detection probes Cline, Roo Code, and Zoo Code at runtime
 - Mismatch sidebar when wrong Artizo plugin installed
 - Webview AI tabs gated on aiAvailable; simple labels when no AI
 
-## 0.1.0
+## [0.1.0] - 2026-06-14
 
 - AI-assisted config creation, update, and syntax repair on all platforms
 - Tabbed wizard UI for config create/update flows
@@ -450,17 +452,58 @@ provider into focused pieces, dead code cleanup
 - Error banner in sidebar for parse failures with auto-repair and AI fix options
 - Per-platform AI chat adapters with build-time tree-shaking
 
-## 0.0.3
+## [0.0.3] - 2026-06-03
 
 - New platform adapter
 - Host data folder separated from server data directory
 
-## 0.0.2
+## [0.0.2] - 2026-06-03
 
 - Server version fetched dynamically from CDN
 - Dependency upgrades
 - Build-time guard against stale merge artifacts in package.json
 
-## 0.0.1
+## [0.0.1] - 2026-06-02
 
 - Initial release
+
+[Unreleased]: https://github.com/aergic-labs/artizo/compare/v0.11.8...HEAD
+[0.11.8]: https://github.com/aergic-labs/artizo/compare/v0.11.7...v0.11.8
+[0.11.7]: https://github.com/aergic-labs/artizo/compare/v0.11.6...v0.11.7
+[0.11.6]: https://github.com/aergic-labs/artizo/compare/v0.11.5...v0.11.6
+[0.11.5]: https://github.com/aergic-labs/artizo/compare/v0.11.4...v0.11.5
+[0.11.4]: https://github.com/aergic-labs/artizo/compare/v0.11.3...v0.11.4
+[0.11.3]: https://github.com/aergic-labs/artizo/compare/v0.11.2...v0.11.3
+[0.11.2]: https://github.com/aergic-labs/artizo/compare/v0.11.1...v0.11.2
+[0.11.1]: https://github.com/aergic-labs/artizo/compare/v0.11.0...v0.11.1
+[0.11.0]: https://github.com/aergic-labs/artizo/compare/v0.10.1...v0.11.0
+[0.10.1]: https://github.com/aergic-labs/artizo/compare/v0.10.0...v0.10.1
+[0.10.0]: https://github.com/aergic-labs/artizo/compare/v0.9.0...v0.10.0
+[0.9.0]: https://github.com/aergic-labs/artizo/compare/v0.8.10...v0.9.0
+[0.8.10]: https://github.com/aergic-labs/artizo/compare/v0.8.9...v0.8.10
+[0.8.9]: https://github.com/aergic-labs/artizo/compare/v0.8.8...v0.8.9
+[0.8.8]: https://github.com/aergic-labs/artizo/compare/v0.8.7...v0.8.8
+[0.8.7]: https://github.com/aergic-labs/artizo/compare/v0.8.6...v0.8.7
+[0.8.6]: https://github.com/aergic-labs/artizo/compare/v0.8.5...v0.8.6
+[0.8.5]: https://github.com/aergic-labs/artizo/compare/v0.8.4...v0.8.5
+[0.8.4]: https://github.com/aergic-labs/artizo/compare/v0.8.3...v0.8.4
+[0.8.3]: https://github.com/aergic-labs/artizo/compare/v0.8.2...v0.8.3
+[0.8.2]: https://github.com/aergic-labs/artizo/compare/v0.8.1...v0.8.2
+[0.8.1]: https://github.com/aergic-labs/artizo/compare/v0.8.0...v0.8.1
+[0.8.0]: https://github.com/aergic-labs/artizo/compare/v0.7.1...v0.8.0
+[0.7.1]: https://github.com/aergic-labs/artizo/compare/v0.7.0...v0.7.1
+[0.7.0]: https://github.com/aergic-labs/artizo/compare/v0.6.2...v0.7.0
+[0.6.2]: https://github.com/aergic-labs/artizo/compare/v0.6.1...v0.6.2
+[0.6.1]: https://github.com/aergic-labs/artizo/compare/v0.6.0...v0.6.1
+[0.6.0]: https://github.com/aergic-labs/artizo/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/aergic-labs/artizo/compare/v0.4.3...v0.5.0
+[0.4.3]: https://github.com/aergic-labs/artizo/compare/v0.4.2...v0.4.3
+[0.4.2]: https://github.com/aergic-labs/artizo/compare/v0.4.1...v0.4.2
+[0.4.1]: https://github.com/aergic-labs/artizo/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/aergic-labs/artizo/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/aergic-labs/artizo/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/aergic-labs/artizo/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/aergic-labs/artizo/compare/v0.0.3...v0.1.0
+[0.0.3]: https://github.com/aergic-labs/artizo/compare/v0.0.2...v0.0.3
+[0.0.2]: https://github.com/aergic-labs/artizo/compare/v0.0.1...v0.0.2
+[0.0.1]: https://github.com/aergic-labs/artizo/releases/tag/v0.0.1
