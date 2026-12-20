@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- Releases come from `CHANGELOG.md`: the release job bumps the version, stamps the section with the version and date, and uses it as the GitHub release notes.
+- `main` blocks force-pushes and deletions. Direct pushes fail the `main-guard` check.
+- GitHub Actions bumped to current majors: checkout v7, setup-node v7, upload-artifact v7.
+- `make release-manual` / `make publish-manual` are the emergency release path.
+- vite 8.4.4 in the lockfile.
+
 ## [0.11.8] - 2026-12-15
 
 ### Added
