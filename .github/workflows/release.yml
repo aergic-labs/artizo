@@ -37,6 +37,15 @@ jobs:
           git add package.json package-lock.json CHANGELOG.md
           git commit -m "chore(release): v${{ steps.version.outputs.version }} [skip ci]"
           git push origin HEAD:main
+      - name: Cache vendored CLI dependencies
+        if: steps.version.outputs.skip != 'true'
+        uses: actions/cache@v6
+        with:
+          path: vendor/devcontainers-cli/node_modules
+          key: ${{ runner.os }}-vendor-cli-deps-${{ hashFiles('vendor/devcontainers-cli/package.json', 'Makefile') }}
+      - name: Mark restored vendored CLI deps current
+        if: steps.version.outputs.skip != 'true'
+        run: touch vendor/devcontainers-cli/node_modules/.package-lock.json 2>/dev/null || true
       - name: Build VSIXs
         if: steps.version.outputs.skip != 'true'
         run: make package
