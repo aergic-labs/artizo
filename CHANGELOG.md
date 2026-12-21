@@ -11,6 +11,7 @@
 - vite 8.4.4 in the lockfile.
 - CI caches the vendored devcontainers CLI dependencies (about 50s per job), touching the restored sentinel so make skips the install.
 - The PR workflow no longer repeats the `check` matrix that `ci` already runs on branch pushes; `package` starts immediately.
+- CI runs `npm audit --audit-level=high` and fails the run on a high or critical advisory.
 
 ## [0.11.8] - 2026-12-15
 
