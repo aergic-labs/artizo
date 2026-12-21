@@ -28,5 +28,12 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
+      - name: Cache vendored CLI dependencies
+        uses: actions/cache@v6
+        with:
+          path: vendor/devcontainers-cli/node_modules
+          key: ${{ runner.os }}-vendor-cli-deps-${{ hashFiles('vendor/devcontainers-cli/package.json', 'Makefile') }}
+      - name: Mark restored vendored CLI deps current
+        run: touch vendor/devcontainers-cli/node_modules/.package-lock.json 2>/dev/null || true
       - run: make check
       - run: make build

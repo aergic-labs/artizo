@@ -9,6 +9,8 @@
 - GitHub Actions bumped to current majors: checkout v7, setup-node v7, upload-artifact v7.
 - `make release-manual` / `make publish-manual` are the emergency release path.
 - vite 8.4.4 in the lockfile.
+- CI caches the vendored devcontainers CLI dependencies (about 50s per job), touching the restored sentinel so make skips the install.
+- The PR workflow no longer repeats the `check` matrix that `ci` already runs on branch pushes; `package` starts immediately.
 
 ## [0.11.8] - 2026-12-15
 
