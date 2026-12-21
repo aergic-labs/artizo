@@ -37,3 +37,14 @@ jobs:
         run: touch vendor/devcontainers-cli/node_modules/.package-lock.json 2>/dev/null || true
       - run: make check
       - run: make build
+
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+      - name: npm audit (fail on high or critical)
+        run: npm audit --audit-level=high
