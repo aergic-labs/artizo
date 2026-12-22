@@ -401,6 +401,9 @@ export function createServices(
 
   const extensionInstaller = new ExtensionInstaller({
     host: host!,
+    marketplaceOptions: {
+      vscodeVersion: vscode.version,
+    },
     getUserExtensionsDir: (containerId) =>
       serverManager.getUserExtensionsDir(containerId),
     localExtensionProvider: (extId) => {

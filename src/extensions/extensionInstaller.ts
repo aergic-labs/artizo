@@ -192,6 +192,58 @@ export class ExtensionInstaller {
    * The caller already checked that copying is valid (universal
    * extension, or apex arch matches target). This just finds the path.
    */
+  /**
+   * Read the actual version (from package.json) and platform suffix (from the
+   * install folder name) of a locally-installed extension so copy-from-apex
+   * registers the files it actually copied instead of the registry's latest.
+   */
+  private readLocalExtensionMeta(
+    localPath: string,
+    id: string,
+    fallback: ExtensionMetadata,
+  ): ExtensionMetadata {
+    let version = fallback.version;
+    let displayName = fallback.displayName;
+    let description = fallback.description;
+    try {
+      const pkg = JSON.parse(
+        fs.readFileSync(path.join(localPath, "package.json"), "utf-8"),
+      ) as { version?: unknown; displayName?: unknown; description?: unknown };
+      if (typeof pkg.version === "string" && pkg.version.trim()) {
+        version = pkg.version.trim();
+      }
+      if (typeof pkg.displayName === "string") {
+        displayName = pkg.displayName;
+      }
+      if (typeof pkg.description === "string") {
+        description = pkg.description;
+      }
+    } catch {
+      // Unreadable or virtual test path; keep fallback metadata.
+    }
+
+    // Folder names follow `<id>-<version>` or `<id>-<version>-<targetPlatform>`.
+    let targetPlatform = fallback.targetPlatform;
+    const base = path.basename(localPath);
+    const prefix = `${id.toLowerCase()}-${version}-`;
+    if (base.toLowerCase().startsWith(prefix)) {
+      const suffix = base.slice(prefix.length);
+      if (suffix) {
+        targetPlatform = suffix;
+      }
+    } else if (base.toLowerCase() === `${id.toLowerCase()}-${version}`) {
+      targetPlatform = undefined;
+    }
+
+    return {
+      ...fallback,
+      version,
+      displayName,
+      description,
+      targetPlatform,
+    };
+  }
+
   private findLocalExtension(extId: string): string | undefined {
     const cached = this.localExtCache.get(extId);
     if (cached !== undefined) return cached;
@@ -506,12 +558,14 @@ export class ExtensionInstaller {
         const localPath = this.findLocalExtension(id);
         if (localPath) {
           // Copy the already-installed extension folder directly.
-          // No download, no extraction needed.
+          // Read version and platform from the local install rather than
+          // stamping the registry's latest metadata onto older local files (#28).
+          const localMeta = this.readLocalExtensionMeta(localPath, id, meta);
           this.emit(onLog, `${id}: copying from apex install (${localPath})`);
           const folderName = extensionFolderName(
             id,
-            meta.version,
-            meta.targetPlatform,
+            localMeta.version,
+            localMeta.targetPlatform,
           );
           const containerExtDir = `${extensionsDir}/${folderName}`;
           await this.copyToContainer(
@@ -524,7 +578,7 @@ export class ExtensionInstaller {
             containerId,
             extensionsDir,
             id,
-            meta,
+            localMeta,
             remoteUser,
           );
           copiedFromLocal = true;

@@ -55,11 +55,124 @@ export interface ExtensionMetadata {
  */
 export interface MarketplaceClientOptions {
   registryUrl?: string;
+  /** IDE VS Code engine version (e.g. `vscode.version`) for compatibility filtering. */
+  vscodeVersion?: string;
   httpGet?: (url: string) => Promise<string>;
+  httpPost?: (
+    url: string,
+    body: string,
+    headers: Record<string, string>,
+  ) => Promise<string>;
   httpDownload?: (url: string, destPath: string) => Promise<void>;
 }
 
 const DEFAULT_REGISTRY_URL = "https://open-vsx.org/api";
+
+/**
+ * Derive the VS Code gallery query endpoint from an Open VSX REST API base URL
+ * (`.../api` -> `.../vscode/gallery/extensionquery`).
+ */
+export function deriveGalleryQueryUrl(registryUrl: string): string | undefined {
+  const trimmed = registryUrl.replace(/\/+$/, "");
+  if (trimmed.endsWith("/api")) {
+    return `${trimmed.slice(0, -4)}/vscode/gallery/extensionquery`;
+  }
+  return undefined;
+}
+
+interface ParsedSemver {
+  major: number;
+  minor: number;
+  patch: number;
+}
+
+function parseSemver(raw: string): ParsedSemver | undefined {
+  const m = raw.trim().match(/^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?/);
+  if (!m) return undefined;
+  return {
+    major: Number(m[1]),
+    minor: m[2] !== undefined ? Number(m[2]) : 0,
+    patch: m[3] !== undefined ? Number(m[3]) : 0,
+  };
+}
+
+function cmpSemver(a: ParsedSemver, b: ParsedSemver): number {
+  if (a.major !== b.major) return a.major - b.major;
+  if (a.minor !== b.minor) return a.minor - b.minor;
+  return a.patch - b.patch;
+}
+
+function satisfiesClause(clause: string, v: ParsedSemver): boolean {
+  const c = clause.trim();
+  if (!c || c === "*" || c === "x" || c === "X") return true;
+
+  // Wildcards like 1.x or 1.93.x
+  const wild = c.match(/^v?(\d+)(?:\.(\d+|x|X|\*))?(?:\.(x|X|\*))?$/);
+  if (wild && (wild[2] === "x" || wild[2] === "X" || wild[2] === "*" || wild[3])) {
+    if (v.major !== Number(wild[1])) return false;
+    if (wild[2] && !/^[xX*]$/.test(wild[2]) && v.minor !== Number(wild[2])) {
+      return false;
+    }
+    return true;
+  }
+
+  const m = c.match(/^(\^|~|>=|<=|>|<|=)?\s*(.+)$/);
+  if (!m) return true;
+  const op = m[1] ?? "=";
+  const target = parseSemver(m[2]);
+  if (!target) return true;
+
+  switch (op) {
+    case "^": {
+      if (cmpSemver(v, target) < 0) return false;
+      // Caret allows minor/patch bumps for major > 0, patch bumps for 0.minor, exact for 0.0.patch.
+      if (target.major > 0) return v.major === target.major;
+      if (target.minor > 0) return v.major === 0 && v.minor === target.minor;
+      return v.major === 0 && v.minor === 0 && v.patch === target.patch;
+    }
+    case "~":
+      return (
+        cmpSemver(v, target) >= 0 &&
+        v.major === target.major &&
+        v.minor === target.minor
+      );
+    case ">=":
+      return cmpSemver(v, target) >= 0;
+    case ">":
+      return cmpSemver(v, target) > 0;
+    case "<=":
+      return cmpSemver(v, target) <= 0;
+    case "<":
+      return cmpSemver(v, target) < 0;
+    case "=":
+      return cmpSemver(v, target) === 0;
+    default:
+      return true;
+  }
+}
+
+/**
+ * Check whether an extension's `engines.vscode` range is satisfied by the
+ * running IDE's VS Code version (e.g. `^1.93.0` against `1.100.2`).
+ * Missing or unparseable ranges/versions default to compatible so we don't
+ * block installs on non-standard metadata.
+ */
+export function isEngineCompatible(
+  engineRange: string | undefined,
+  vscodeVersion: string,
+): boolean {
+  if (!engineRange) return true;
+  const trimmed = engineRange.trim();
+  if (!trimmed || trimmed === "*") return true;
+  const v = parseSemver(vscodeVersion);
+  if (!v) return true;
+
+  // Support OR groups (`||`) and space-separated AND clauses (`>=1.80.0 <2.0.0`).
+  return trimmed.split("||").some((group) => {
+    const clauses = group.trim().split(/\s+/).filter(Boolean);
+    return clauses.length > 0 && clauses.every((cl) => satisfiesClause(cl, v));
+  });
+}
 
 /** Max HTTP redirects to follow before giving up (prevents redirect loops). */
 const MAX_REDIRECTS = 5;
@@ -225,12 +338,80 @@ function defaultHttpDownload(
   });
 }
 
+function defaultHttpPost(
+  url: string,
+  body: string,
+  headers: Record<string, string>,
+  redirectsLeft = MAX_REDIRECTS,
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    if (!url.startsWith("https:")) {
+      reject(new Error(`Refusing non-HTTPS URL: ${url}`));
+      return;
+    }
+    const req = https.request(
+      url,
+      {
+        method: "POST",
+        headers: {
+          ...headers,
+          "Content-Length": Buffer.byteLength(body),
+        },
+      },
+      (res) => {
+        if (
+          res.statusCode &&
+          res.statusCode >= 300 &&
+          res.statusCode < 400 &&
+          res.headers.location
+        ) {
+          res.resume();
+          if (redirectsLeft <= 0) {
+            reject(new Error(`Too many redirects posting to ${url}`));
+            return;
+          }
+          try {
+            const next = resolveRedirect(res.headers.location, url);
+            defaultHttpPost(next, body, headers, redirectsLeft - 1).then(
+              resolve,
+              reject,
+            );
+          } catch (err) {
+            reject(err instanceof Error ? err : new Error(String(err)));
+          }
+          return;
+        }
+
+        if (res.statusCode && res.statusCode >= 400) {
+          res.resume();
+          reject(new Error(`HTTP ${res.statusCode} for ${url}`));
+          return;
+        }
+
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => resolve(Buffer.concat(chunks).toString("utf-8")));
+        res.on("error", reject);
+      },
+    );
+    req.on("error", reject);
+    req.write(body);
+    req.end();
+  });
+}
+
 /**
  * Client for the Open VSX Registry.
  */
 export class MarketplaceClient {
   private readonly registryUrl: string;
+  private readonly vscodeVersion: string | undefined;
   private readonly httpGet: (url: string) => Promise<string>;
+  private readonly httpPost: (
+    url: string,
+    body: string,
+    headers: Record<string, string>,
+  ) => Promise<string>;
   private readonly httpDownload: (
     url: string,
     destPath: string,
@@ -238,12 +419,103 @@ export class MarketplaceClient {
 
   constructor(options?: MarketplaceClientOptions) {
     this.registryUrl = options?.registryUrl ?? DEFAULT_REGISTRY_URL;
+    this.vscodeVersion = options?.vscodeVersion;
     this.httpGet = options?.httpGet ?? defaultHttpGet;
+    this.httpPost = options?.httpPost ?? defaultHttpPost;
     this.httpDownload = options?.httpDownload ?? defaultHttpDownload;
   }
 
   /**
+   * Query the Open VSX VS Code gallery endpoint for all versions of an
+   * extension and pick the newest stable version compatible with
+   * `this.vscodeVersion` (and matching `targetPlatform` when provided).
+   */
+  private async findCompatibleVersion(
+    id: string,
+    targetPlatform?: string,
+  ): Promise<string | undefined> {
+    const galleryUrl = deriveGalleryQueryUrl(this.registryUrl);
+    if (!galleryUrl) return undefined;
+
+    const payload = JSON.stringify({
+      filters: [{ criteria: [{ filterType: 7, value: id }] }],
+      // 0x1 = IncludeVersions, 0x10 = IncludeVersionProperties
+      flags: 0x1 | 0x10,
+    });
+
+    let raw: string;
+    try {
+      raw = await this.httpPost(galleryUrl, payload, {
+        "Content-Type": "application/json",
+        Accept: "application/json;api-version=3.0-preview.1",
+      });
+    } catch {
+      return undefined;
+    }
+
+    let parsed: {
+      results?: Array<{
+        extensions?: Array<{
+          versions?: Array<{
+            version?: string;
+            targetPlatform?: string;
+            properties?: Array<{ key?: string; value?: string }>;
+          }>;
+        }>;
+      }>;
+    };
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return undefined;
+    }
+
+    const versions = parsed.results?.[0]?.extensions?.[0]?.versions;
+    if (!Array.isArray(versions) || versions.length === 0) return undefined;
+
+    const matchesEngine = (props?: Array<{ key?: string; value?: string }>) => {
+      if (!this.vscodeVersion) return true;
+      const engine = props?.find(
+        (p) => p.key === "Microsoft.VisualStudio.Code.Engine",
+      )?.value;
+      return isEngineCompatible(engine, this.vscodeVersion);
+    };
+    const isPreRelease = (props?: Array<{ key?: string; value?: string }>) =>
+      props?.some(
+        (p) =>
+          p.key === "Microsoft.VisualStudio.Code.PreRelease" &&
+          p.value === "true",
+      ) ?? false;
+
+    const stableCompat = versions.filter(
+      (v) =>
+        typeof v.version === "string" &&
+        !isPreRelease(v.properties) &&
+        matchesEngine(v.properties),
+    );
+
+    if (stableCompat.length === 0) return undefined;
+
+    if (targetPlatform) {
+      const exact = stableCompat.find(
+        (v) => v.targetPlatform === targetPlatform,
+      );
+      if (exact?.version) return exact.version;
+      const universal = stableCompat.find(
+        (v) => !v.targetPlatform || v.targetPlatform === "universal",
+      );
+      if (universal?.version) return universal.version;
+    }
+
+    return stableCompat[0].version;
+  }
+
+  /**
    * Fetch extension metadata from the Open VSX Registry.
+   *
+   * When the latest version is a pre-release or incompatible with
+   * `vscodeVersion`, falls back to the newest compatible stable version
+   * via the gallery query endpoint.
    *
    * @param id - Extension ID in "namespace.name" format
    * @param targetPlatform - Optional target platform. When set and the
@@ -259,7 +531,32 @@ export class MarketplaceClient {
     const url = `${this.registryUrl}/${namespace}/${name}`;
 
     const body = await this.httpGet(url);
-    const data = JSON.parse(body);
+    let data = JSON.parse(body);
+
+    const engineRange: string | undefined =
+      typeof data.engines?.vscode === "string"
+        ? data.engines.vscode
+        : undefined;
+    const isIncompatible =
+      Boolean(this.vscodeVersion) &&
+      !isEngineCompatible(engineRange, this.vscodeVersion!);
+
+    if (Boolean(data.preRelease) || isIncompatible) {
+      const compatibleVersion = await this.findCompatibleVersion(
+        id,
+        targetPlatform,
+      );
+      if (compatibleVersion && compatibleVersion !== data.version) {
+        try {
+          const verBody = await this.httpGet(
+            `${this.registryUrl}/${namespace}/${name}/${compatibleVersion}`,
+          );
+          data = JSON.parse(verBody);
+        } catch {
+          // Keep original metadata if the version-specific fetch fails.
+        }
+      }
+    }
 
     const downloads: Record<string, string> | undefined =
       typeof data.downloads === "object" && data.downloads !== null

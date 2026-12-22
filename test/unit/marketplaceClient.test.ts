@@ -12,6 +12,8 @@ import {
   parseExtensionId,
   parseSha256,
   deriveChecksumUrl,
+  deriveGalleryQueryUrl,
+  isEngineCompatible,
   MarketplaceClient,
   type ExtensionMetadata,
 } from "../../src/extensions/marketplaceClient";
@@ -56,13 +58,17 @@ describe("MarketplaceClient", () => {
 
   function createClient(overrides?: {
     httpGet?: any;
+    httpPost?: any;
     httpDownload?: any;
     registryUrl?: string;
+    vscodeVersion?: string;
   }) {
     return new MarketplaceClient({
       httpGet: overrides?.httpGet ?? mockHttpGet,
+      httpPost: overrides?.httpPost,
       httpDownload: overrides?.httpDownload ?? mockHttpDownload,
       registryUrl: overrides?.registryUrl,
+      vscodeVersion: overrides?.vscodeVersion,
     });
   }
 
@@ -354,6 +360,149 @@ describe("MarketplaceClient", () => {
       const result = await client.downloadFromMetadata(metadata, tmpDir);
 
       expect(fs.existsSync(result)).toBe(true);
+    });
+  });
+
+  describe("engine compatibility & pre-release filtering (#28)", () => {
+    it("isEngineCompatible handles caret, tilde, comparators, wildcards, and OR/AND", () => {
+      expect(isEngineCompatible("^1.93.0", "1.100.2")).toBe(true);
+      expect(isEngineCompatible("^1.144.0", "1.100.2")).toBe(false);
+      expect(isEngineCompatible("^1.93.0", "2.0.0")).toBe(false);
+      expect(isEngineCompatible("~1.93.0", "1.93.5")).toBe(true);
+      expect(isEngineCompatible("~1.93.0", "1.94.0")).toBe(false);
+      expect(isEngineCompatible(">=1.80.0 <1.110.0", "1.100.0")).toBe(true);
+      expect(isEngineCompatible(">=1.80.0 <1.100.0", "1.100.0")).toBe(false);
+      expect(isEngineCompatible("^1.144.0 || ^1.93.0", "1.100.2-insider")).toBe(
+        true,
+      );
+      expect(isEngineCompatible("*", "1.80.0")).toBe(true);
+      expect(isEngineCompatible("1.x", "1.100.2")).toBe(true);
+      expect(isEngineCompatible(undefined, "1.100.2")).toBe(true);
+    });
+
+    it("deriveGalleryQueryUrl maps Open VSX /api to gallery extensionquery", () => {
+      expect(deriveGalleryQueryUrl("https://open-vsx.org/api")).toBe(
+        "https://open-vsx.org/vscode/gallery/extensionquery",
+      );
+      expect(deriveGalleryQueryUrl("https://custom.example.com/v1")).toBe(
+        undefined,
+      );
+    });
+
+    it("falls back to newest compatible stable version when latest is pre-release or incompatible", async () => {
+      const httpGet = vi.fn(async (url: string) => {
+        if (url === "https://open-vsx.org/api/rust-lang/rust-analyzer") {
+          return JSON.stringify({
+            version: "0.4.3163",
+            preRelease: true,
+            engines: { vscode: "^1.144.0" },
+            files: { download: "https://example.com/0.4.3163.vsix" },
+          });
+        }
+        if (
+          url === "https://open-vsx.org/api/rust-lang/rust-analyzer/0.3.3113"
+        ) {
+          return JSON.stringify({
+            version: "0.3.3113",
+            preRelease: false,
+            engines: { vscode: "^1.93.0" },
+            downloads: {
+              "linux-x64": "https://example.com/0.3.3113-linux-x64.vsix",
+              universal: "https://example.com/0.3.3113.vsix",
+            },
+            files: { download: "https://example.com/0.3.3113.vsix" },
+          });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      });
+
+      const httpPost = vi.fn().mockResolvedValue(
+        JSON.stringify({
+          results: [
+            {
+              extensions: [
+                {
+                  versions: [
+                    {
+                      version: "0.4.3163",
+                      targetPlatform: "linux-x64",
+                      properties: [
+                        {
+                          key: "Microsoft.VisualStudio.Code.PreRelease",
+                          value: "true",
+                        },
+                        {
+                          key: "Microsoft.VisualStudio.Code.Engine",
+                          value: "^1.144.0",
+                        },
+                      ],
+                    },
+                    {
+                      version: "0.3.3162",
+                      targetPlatform: "linux-x64",
+                      properties: [
+                        {
+                          key: "Microsoft.VisualStudio.Code.Engine",
+                          value: "^1.144.0",
+                        },
+                      ],
+                    },
+                    {
+                      version: "0.3.3113",
+                      targetPlatform: "linux-x64",
+                      properties: [
+                        {
+                          key: "Microsoft.VisualStudio.Code.Engine",
+                          value: "^1.93.0",
+                        },
+                      ],
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        }),
+      );
+
+      const client = createClient({
+        httpGet,
+        httpPost,
+        vscodeVersion: "1.100.2",
+      });
+      const info = await client.getExtensionInfo(
+        "rust-lang.rust-analyzer",
+        "linux-x64",
+      );
+
+      expect(info.version).toBe("0.3.3113");
+      expect(info.targetPlatform).toBe("linux-x64");
+      expect(info.downloadUrl).toBe(
+        "https://example.com/0.3.3113-linux-x64.vsix",
+      );
+      expect(httpPost).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not query gallery when latest version is already stable and compatible", async () => {
+      const httpGet = vi.fn().mockResolvedValue(
+        JSON.stringify({
+          version: "1.2.0",
+          preRelease: false,
+          engines: { vscode: "^1.85.0" },
+          files: { download: "https://example.com/1.2.0.vsix" },
+        }),
+      );
+      const httpPost = vi.fn();
+
+      const client = createClient({
+        httpGet,
+        httpPost,
+        vscodeVersion: "1.100.2",
+      });
+      const info = await client.getExtensionInfo("pub.ext");
+
+      expect(info.version).toBe("1.2.0");
+      expect(httpPost).not.toHaveBeenCalled();
     });
   });
 });
