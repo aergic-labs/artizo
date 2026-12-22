@@ -16,6 +16,7 @@
 - Added a small Go exec wrapper on the SSH host so `exec` and `terminate` work through the ExecServer, which has no pid.
 - Retires a sideloaded copy already on the host, using the extensions directory cached by the sideload.
 - Container authorities carry the parent remote authority verbatim, so chaining works with any remote-ssh that implements `resolveExecServer`; legacy authorities still resolve.
+- Pinned Alpine `busybox-static` (`1.37.0-r34`) by version and SHA-256 in `scripts/download-busybox.mjs`, skipping download when local binaries already match.
 
 ### Fixed
 

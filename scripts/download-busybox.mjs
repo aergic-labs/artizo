@@ -4,14 +4,15 @@
  */
 
 /**
- * Download busybox-static binaries from Alpine CDN.
+ * Download pinned busybox-static binaries from Alpine CDN and verify SHA-256.
  *
- * Usage: node scripts/download-busybox.mjs [--arch=x86_64,aarch64] [--alpine=3.23]
+ * Usage: node scripts/download-busybox.mjs [--arch=x86_64,aarch64] [--force]
  *
- * Extracts bin/busybox.static from each .apk and writes to tools/busybox/.
+ * Skips download when tools/busybox/bb-<arch> already matches the pinned hash.
  * Uses only Node.js built-ins; no shell, tar, or curl required.
  */
 
+import { createHash } from "node:crypto";
 import { mkdir, writeFile, readFile } from "node:fs/promises";
 import { get } from "node:https";
 import { gunzipSync } from "node:zlib";
@@ -22,6 +23,14 @@ import { setTimeout as sleep } from "node:timers/promises";
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const DEST_DIR = `${ROOT}/tools/busybox`;
 
+// Pinned Alpine busybox-static release and expected extracted binary SHA-256.
+const ALPINE_VERSION = "3.23";
+const BUSYBOX_VERSION = "1.37.0-r34";
+const PINNED_SHA256 = {
+  x86_64: "cfb7eac98dd47b927e87a5c4efed1a3b5bdebfc8026b4c9cead33fe75962ed17",
+  aarch64: "4d387d7a35f7fd5cec0200b07eec92f48230a76d221842adf0f0a939c4a70927",
+};
+
 // Alpine CDN arch -> our runtime arch (matches validateArch in serverManager.ts)
 const ALPINE_TO_RUNTIME = {
   x86_64: "x64",
@@ -31,8 +40,12 @@ const ALPINE_TO_RUNTIME = {
 // CLI args
 
 const args = process.argv.slice(2);
-const alpineVer = parseArg("--alpine") ?? "3.23";
+const forceDownload = args.includes("--force");
 const archList = (parseArg("--arch") ?? "x86_64,aarch64").split(",");
+
+function sha256(buf) {
+  return createHash("sha256").update(buf).digest("hex");
+}
 
 function parseArg(flag) {
   for (const a of args) {
@@ -101,25 +114,6 @@ function extractFromTarGz(gzBuf, targetPath) {
   return null;
 }
 
-/**
- * Parse the APKINDEX to find the version of busybox-static.
- * Format: multiple entries separated by blank lines.
- * Each entry: P:package\nV:version\n...lines...
- */
-function parseBusyboxVersion(indexTarGz) {
-  // APKINDEX.tar.gz contains a single file called APKINDEX
-  const entry = extractFromTarGz(indexTarGz, "APKINDEX");
-  if (!entry) throw new Error("APKINDEX file not found in APKINDEX.tar.gz");
-  const text = entry.toString("utf-8");
-  const chunks = text.split(/\n\n+/);
-  for (const chunk of chunks) {
-    if (!chunk.includes("P:busybox-static")) continue;
-    const match = chunk.match(/^V:(.+)$/m);
-    if (match) return match[1].trim();
-  }
-  throw new Error("busybox-static not found in APKINDEX");
-}
-
 // Main
 
 // Windows AV (Defender et al.) briefly locks a freshly-written executable
@@ -153,54 +147,45 @@ async function writeBinary(dest, buf) {
 async function main() {
   await mkdir(DEST_DIR, { recursive: true });
 
-  const cdn = `https://dl-cdn.alpinelinux.org/alpine/v${alpineVer}/main`;
+  const cdn = `https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VERSION}/main`;
 
   for (const alpineArch of archList) {
+    const expectedHash = PINNED_SHA256[alpineArch];
+    if (!expectedHash) {
+      throw new Error(`No pinned busybox SHA-256 for arch: ${alpineArch}`);
+    }
     const runtimeArch = ALPINE_TO_RUNTIME[alpineArch] ?? alpineArch;
+    const dest = `${DEST_DIR}/bb-${runtimeArch}`;
     console.log(`${alpineArch} -> bb-${runtimeArch}`);
 
-    if (alpineArch === "x86_64") {
-      await resolveLocal(runtimeArch);
-    } else {
-      await resolveRemote(alpineArch, runtimeArch, cdn);
+    if (!forceDownload) {
+      try {
+        const existing = await readFile(dest);
+        if (sha256(existing) === expectedHash) {
+          console.log(`  up to date (busybox-static ${BUSYBOX_VERSION}, sha256 verified)`);
+          continue;
+        }
+      } catch {
+        // Missing or unreadable; fall through to download.
+      }
     }
-  }
-}
 
-async function resolveRemote(alpineArch, runtimeArch, cdn) {
-  const indexUrl = `${cdn}/${alpineArch}/APKINDEX.tar.gz`;
-  process.stdout.write(`  Fetching index... `);
-  const indexBuf = await download(indexUrl);
-  const ver = parseBusyboxVersion(indexBuf);
-  console.log(`busybox-static ${ver}`);
+    const apkUrl = `${cdn}/${alpineArch}/busybox-static-${BUSYBOX_VERSION}.apk`;
+    process.stdout.write(`  Downloading busybox-static ${BUSYBOX_VERSION}... `);
+    const apkBuf = await download(apkUrl);
 
-  const apkUrl = `${cdn}/${alpineArch}/busybox-static-${ver}.apk`;
-  process.stdout.write(`  Downloading apk... `);
-  const apkBuf = await download(apkUrl);
+    const binary = extractFromTarGz(apkBuf, "bin/busybox.static");
+    if (!binary) throw new Error("bin/busybox.static not found in apk");
 
-  const binary = extractFromTarGz(apkBuf, "bin/busybox.static");
-  if (!binary) throw new Error("bin/busybox.static not found in apk");
+    const actualHash = sha256(binary);
+    if (actualHash !== expectedHash) {
+      throw new Error(
+        `SHA-256 mismatch for ${alpineArch} busybox-static ${BUSYBOX_VERSION}: expected ${expectedHash}, got ${actualHash}`,
+      );
+    }
 
-  await writeBinary(`${DEST_DIR}/bb-${runtimeArch}`, binary);
-  console.log(`done (${(binary.length / 1024 / 1024).toFixed(1)} MB)`);
-}
-
-/**
- * Copy busybox.static from local Alpine system (APK installs to /bin).
- * Falls back to remote download if not found locally.
- */
-async function resolveLocal(runtimeArch) {
-  try {
-    const buf = await readFile("/bin/busybox.static");
-    await writeBinary(`${DEST_DIR}/bb-${runtimeArch}`, buf);
-    console.log(`  busybox-static -> tools/busybox/bb-${runtimeArch} (local)`);
-    console.log(`  done (${(buf.length / 1024 / 1024).toFixed(1)} MB)`);
-  } catch {
-    await resolveRemote(
-      "x86_64",
-      runtimeArch,
-      `https://dl-cdn.alpinelinux.org/alpine/v${alpineVer}/main`,
-    );
+    await writeBinary(dest, binary);
+    console.log(`done (${(binary.length / 1024 / 1024).toFixed(1)} MB, sha256 verified)`);
   }
 }
 
