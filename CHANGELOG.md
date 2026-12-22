@@ -1,5 +1,30 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- `artizo.dockerRemotePath` (default `docker`) sets the Docker executable path on the remote SSH host, separate from `artizo.dockerPath` for the local machine.
+- `artizo.useLegacyBuilder` (default `false`) builds devcontainers with the legacy Docker builder.
+- The sidebar shows the Docker host's machine name and OS at the top, so you can tell which Docker you are driving.
+- Cursor is recognized as its own fork: `.cursor-server` install path, `cursor-server` binary, correct argv.json, and `cursor` labels.
+
+### Changed
+
+- artizo runs UI-side only: remote work goes through the parent remote's ExecServer, and nothing is sideloaded onto the SSH host.
+- Removed the sideload bootstrap, the remote argv patch, the `ssh -L` fallback, and the apex askpass server.
+- Added a small Go agent on the SSH host so `exec` and `terminate` work through the ExecServer, which has no pid.
+- Retires a sideloaded copy already on the host, using the extensions directory cached by the sideload.
+- Container authorities carry the parent remote authority verbatim, so chaining works with any remote-ssh that implements `resolveExecServer`; legacy authorities still resolve.
+
+### Fixed
+
+- `forwardPorts` entries of the form `"host:port"` forward to that host inside the container instead of `127.0.0.1`, so Compose service names work. Loopback aliases (`localhost`, `127.0.0.1`) are treated as the bare port.
+- The sidebar lists `"host:port"` entries and writes spec-valid entries, with the label in `portsAttributes` instead of an invalid object entry.
+- The SSH-host relay creates `/tmp/.artizo/relays` on start, so relay reuse and heal work on a host that has not run it before.
+- Devcontainer features and the feature lockfile stage on the SSH host instead of the apex, so `features` work in remote windows.
+- Compose services with a `build:` block resolve their Dockerfile on the SSH host instead of the apex, so Compose builds work from a Windows apex.
+
 ## [0.11.9] - 2026-12-22
 
 ### Changed
