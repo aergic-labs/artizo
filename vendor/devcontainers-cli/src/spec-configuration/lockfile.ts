@@ -5,7 +5,8 @@
 
 import * as path from 'path';
 import { DevContainerConfig } from './configuration';
-import { readLocalFile, writeLocalFile } from '../spec-utils/pfs';
+import { uriToFsPath } from './configurationCommonUtils';
+import { OpsHost, fileOps } from '../spec-utils/fileOps';
 import { ContainerFeatureInternalParams, DirectTarballSourceInformation, FeatureSet, FeaturesConfig, OCISourceInformation } from './containerFeaturesConfiguration';
 
 
@@ -50,8 +51,9 @@ export async function writeLockfile(params: ContainerFeatureInternalParams, conf
 		return;
 	}
 
-	const lockfilePath = getLockfilePath(config);
-	const oldLockfileContent = await readLocalFile(lockfilePath)
+	const ops = fileOps(params.cliHost);
+	const lockfilePath = getLockfilePath(config, params.cliHost?.platform ?? process.platform);
+	const oldLockfileContent = await ops.readFile(lockfilePath)
 		.catch(err => {
 			if (err?.code !== 'ENOENT') {
 				throw err;
@@ -79,14 +81,15 @@ export async function writeLockfile(params: ContainerFeatureInternalParams, conf
 		if (params.frozenLockfile) {
 			throw new Error('Lockfile does not match.');
 		}
-		await writeLocalFile(lockfilePath, newLockfileContent);
+		await ops.writeFile(lockfilePath, newLockfileContent);
 	}
 	return;
 }
 
-export async function readLockfile(config: DevContainerConfig): Promise<{ lockfile?: Lockfile; initLockfile?: boolean }> {
+export async function readLockfile(config: DevContainerConfig, host?: OpsHost): Promise<{ lockfile?: Lockfile; initLockfile?: boolean }> {
+	const ops = fileOps(host);
 	try {
-		const content = await readLocalFile(getLockfilePath(config));
+		const content = await ops.readFile(getLockfilePath(config, host?.platform ?? process.platform));
 		// If empty file, use as marker to initialize lockfile when build completes.
 		if (content.toString().trim() === '') {
 			return { initLockfile: true };
@@ -100,7 +103,11 @@ export async function readLockfile(config: DevContainerConfig): Promise<{ lockfi
 	}
 }
 
-export function getLockfilePath(configOrPath: DevContainerConfig | string) {
-	const configPath = typeof configOrPath === 'string' ? configOrPath : configOrPath.configFilePath!.fsPath;
-	return path.join(path.dirname(configPath), path.basename(configPath).startsWith('.') ? '.devcontainer-lock.json' : 'devcontainer-lock.json');  
+export function getLockfilePath(configOrPath: DevContainerConfig | string, platform: NodeJS.Platform = process.platform) {
+	// `fsPath` is formatted for the machine running this code (the apex), so a
+	// remote target would get `\home\...` and a relative lockfilePath. Convert
+	// with the target platform, the same way the CLI resolves config paths.
+	const configPath = typeof configOrPath === 'string' ? configOrPath : uriToFsPath(configOrPath.configFilePath!, platform);
+	const pathModule = platform === 'win32' ? path.win32 : path.posix;
+	return pathModule.join(pathModule.dirname(configPath), pathModule.basename(configPath).startsWith('.') ? '.devcontainer-lock.json' : 'devcontainer-lock.json');
 }

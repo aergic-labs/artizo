@@ -160,8 +160,14 @@ function createService() {
 // reloadFromContent is a spy capturing the final patched JSON.
 function makeMockDoc(content: string) {
   const lines = content.split("\n");
+  let text = content;
   return {
-    getText: () => content,
+    getText: () => text,
+    // Simulates the real applyEdit/save cycle so a second patchConfig in the
+    // same operation reads the updated document, as it does in production.
+    setText: (next: string) => {
+      text = next;
+    },
     uri: { fsPath: "/test/.devcontainer/devcontainer.json" },
     lineCount: lines.length,
     lineAt: (i: number) => ({
@@ -177,13 +183,16 @@ function makeMockDoc(content: string) {
 
 async function editable(service: ConfigEditService, content: string) {
   const { applyEdits } = await import("jsonc-parser");
-  vi.spyOn(service as any, "getEditorDoc").mockResolvedValue(
-    makeMockDoc(content),
-  );
+  const doc = makeMockDoc(content);
+  vi.spyOn(service as any, "getEditorDoc").mockResolvedValue(doc);
   vi.spyOn(service as any, "applyAndSave").mockImplementation((async (
     c: unknown,
     edits: unknown,
-  ) => applyEdits(c as string, edits as any)) as any);
+  ) => {
+    const patched = applyEdits(c as string, edits as any);
+    doc.setText(patched);
+    return patched;
+  }) as any);
   return vi
     .spyOn(service as any, "reloadFromContent")
     .mockResolvedValue(undefined);
@@ -337,12 +346,27 @@ describe("ConfigEditService config edits", () => {
       expect(reload.mock.calls[0][0]).toContain("8080");
     });
 
-    it("addPort appends a labeled port object", async () => {
+    it("addPort writes a spec entry and puts the label in portsAttributes", async () => {
       const reload = await editable(service, "{}");
       await (service as any).addPort(3000, "web");
-      const patched = reload.mock.calls[0][0];
-      expect(patched).toContain("web");
-      expect(patched).toContain("3000");
+      const patched = reload.mock.calls.map((c) => c[0]);
+      expect(patched[0]).toContain("3000");
+      expect(patched[0]).not.toContain('"port"');
+      expect(patched[patched.length - 1]).toContain("portsAttributes");
+      expect(patched[patched.length - 1]).toContain("web");
+    });
+
+    it("addPort writes host:port when a container host is given", async () => {
+      const reload = await editable(service, "{}");
+      await (service as any).addPort(5432, "", "db");
+      expect(reload.mock.calls[0][0]).toContain('"db:5432"');
+    });
+
+    it("addPort writes a loopback host as the bare port", async () => {
+      const reload = await editable(service, "{}");
+      await (service as any).addPort(1234, "", "localhost");
+      expect(reload.mock.calls[0][0]).toContain("1234");
+      expect(reload.mock.calls[0][0]).not.toContain("localhost");
     });
 
     it("removePort drops the port at the given index", async () => {
@@ -354,6 +378,37 @@ describe("ConfigEditService config edits", () => {
       const patched = reload.mock.calls[0][0];
       expect(patched).not.toContain("3000");
       expect(patched).toContain("8080");
+    });
+
+    it("removePort drops a label-only portsAttributes entry", async () => {
+      const reload = await editable(
+        service,
+        '{ "forwardPorts": [1234], "portsAttributes": { "1234": { "label": "test" } } }',
+      );
+      await (service as any).removePort(0);
+      const last = reload.mock.calls[reload.mock.calls.length - 1][0];
+      expect(last).not.toContain("1234");
+      expect(last).not.toContain("label");
+    });
+
+    it("removePort keeps other attributes and removes only the label", async () => {
+      const reload = await editable(
+        service,
+        '{ "forwardPorts": ["db:5432"], "portsAttributes": { "5432": { "label": "db", "onAutoForward": "silent" } } }',
+      );
+      await (service as any).removePort(0);
+      const last = reload.mock.calls[reload.mock.calls.length - 1][0];
+      expect(last).not.toContain("label");
+      expect(last).toContain("onAutoForward");
+    });
+
+    it("removePort leaves portsAttributes alone when there is no label", async () => {
+      const reload = await editable(
+        service,
+        '{ "forwardPorts": [3000], "portsAttributes": { "3000": { "onAutoForward": "silent" } } }',
+      );
+      await (service as any).removePort(0);
+      expect(reload).toHaveBeenCalledTimes(1);
     });
 
     it("addExtension appends to customizations.vscode.extensions", async () => {

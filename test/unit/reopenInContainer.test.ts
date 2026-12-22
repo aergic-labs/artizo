@@ -43,7 +43,7 @@ vi.mock("vscode", () => {
     })),
     ProgressLocation: { Notification: 15 },
     // ExtensionKind.Workspace so detectTier reports LocalHost/workspace owner,
-    // taking the States 1-3 authority path (no relay daemon).
+    // taking the direct authority path (no relay daemon).
     ExtensionKind: { UI: 1, Workspace: 2 },
     env: { remoteAuthority: undefined, remoteName: undefined },
     Uri: {
@@ -111,14 +111,13 @@ vi.mock("../../src/devcontainer/readResolvedConfig", () => ({
   ) => rawConfig),
 }));
 
-// Mock containerProxy so the State 4 path doesn't spawn a real relay daemon.
-const { mockStartRelayDaemon, mockDecodeSshAuthority } = vi.hoisted(() => ({
+// Mock containerProxy so the devcontainer-over-SSH path doesn't spawn a real
+// relay daemon.
+const { mockStartRelayDaemon } = vi.hoisted(() => ({
   mockStartRelayDaemon: vi.fn(),
-  mockDecodeSshAuthority: vi.fn(),
 }));
 vi.mock("../../src/remote/containerProxy", () => ({
   startRelayDaemon: mockStartRelayDaemon,
-  decodeSshAuthority: mockDecodeSshAuthority,
 }));
 
 // Mock productInfo so the SSH host's node path is deterministic.
@@ -215,7 +214,6 @@ describe("reopenInContainer", () => {
     // Don't call vi.clearAllMocks(); it breaks vi.mock factory exports
     // for dynamic imports.
     mockStartRelayDaemon.mockReset();
-    mockDecodeSshAuthority.mockReset();
     vi.stubGlobal(
       "setTimeout",
       vi.fn((fn: any) => {
@@ -493,11 +491,6 @@ describe("reopenInContainer", () => {
         connectionToken: "token-xyz",
       }),
     });
-    mockDecodeSshAuthority.mockReturnValue({
-      sshHost: "34.136.190.14",
-      sshUser: "dev",
-      sshPort: 22,
-    });
     mockStartRelayDaemon.mockResolvedValue({ port: 4444 });
 
     try {
@@ -519,13 +512,11 @@ describe("reopenInContainer", () => {
       const json = JSON.parse(
         Buffer.from(hex, "hex").toString("utf-8"),
       ) as Record<string, unknown>;
-      // Stable fields only: volatile ones would change the workspace ID on
-      // every reopen.
+      // Stable fields only: the parent authority plus the two paths. Volatile
+      // fields would change the workspace ID on every reopen.
       expect(json).toEqual({
-        proxy: true,
-        sshHost: "34.136.190.14",
-        sshUser: "dev",
-        sshPort: 22,
+        v: 1,
+        via: "ssh-remote+abc",
         hostWorkspacePath: "/workspace",
         workspacePath: "/workspaces/test-project",
       });

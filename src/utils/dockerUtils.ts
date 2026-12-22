@@ -15,7 +15,10 @@ import type { Socket } from "node:net";
 import { EventEmitter } from "node:events";
 import { PassThrough, Writable, type Readable } from "node:stream";
 import { getDockerPath } from "../docker/execPolicy.js";
-import { getActiveExecServer } from "../remote/execServerCache";
+import {
+  getActiveExecServer,
+  getExecServerUnavailable,
+} from "../remote/execServerCache";
 import type {
   ExecServer,
   SpawnedCommand,
@@ -338,9 +341,22 @@ export function pipeDockerRelay(child: DockerProcess, socket: Socket): void {
   });
 }
 
-// TCP relay: connects to container port, relays stdin/stdout.
-export function tcpRelayScript(port: number): string {
-  return `const n=require("net"),c=n.createConnection(${port},"127.0.0.1",()=>{process.stdin.pipe(c);c.pipe(process.stdout);process.stdin.resume()});c.on("error",()=>process.exit(1));c.on("close",()=>process.exit(0));process.stdin.on("close",()=>process.exit(0))`;
+// TCP relay: connects to the container-side host/port, relays stdin/stdout.
+// `host` is resolved inside the container (Compose service name or alias);
+// bare ports use loopback.
+export function tcpRelayScript(port: number, host = "127.0.0.1"): string {
+  return `const n=require("net"),c=n.createConnection(${port},${JSON.stringify(host)},()=>{process.stdin.pipe(c);c.pipe(process.stdout);process.stdin.resume()});c.on("error",()=>process.exit(1));c.on("close",()=>process.exit(0));process.stdin.on("close",()=>process.exit(0))`;
+}
+
+/**
+ * In an SSH-class window with no remote ExecServer, refuse to run on the
+ * local machine. The reason is set at activation; throwing here surfaces it
+ * as a command error popup instead of a confusing local Docker failure.
+ */
+function assertRemoteDocker(): void {
+  if (getActiveExecServer()) return;
+  const reason = getExecServerUnavailable();
+  if (reason) throw new Error(reason);
 }
 
 export async function dockerSpawn(
@@ -348,6 +364,7 @@ export async function dockerSpawn(
   args: string[],
   options?: SpawnOptions,
 ): Promise<DockerProcess> {
+  assertRemoteDocker();
   const execServer = getActiveExecServer();
   if (execServer?.spawn) {
     const spawned = await execServer.spawn(
@@ -360,11 +377,12 @@ export async function dockerSpawn(
   return spawn(dockerPath ?? getDockerPath(), args, options ?? {});
 }
 
-export function execFilePromise(
+export async function execFilePromise(
   command: string,
   args: string[],
   options?: { cwd?: string },
 ): Promise<ExecResult> {
+  assertRemoteDocker();
   // Remote tier: run on the SSH host through the ExecServer. Local tier falls
   // through to execFile.
   const execServer = getActiveExecServer();

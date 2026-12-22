@@ -52,9 +52,42 @@ export async function launch(
   getLogger().info(
     `[launch] cwd=${options.workspaceFolder} configFile=${options.configFile?.toString() ?? "(none)"} override=${options.overrideConfigFile?.toString() ?? "(none)"}`,
   );
-  return withRemoteCliHost(options.workspaceFolder, () =>
-    vendor().launch(options, providedIdLabels, disposables),
-  );
+  // Setting artizo.useLegacyBuilder: the legacy Docker builder reads
+  // Dockerfiles client side and ignores BuildKit build contexts, so disable
+  // BuildKit for the CLI and for the Docker processes it spawns.
+  const legacyBuilder = isLegacyBuilderEnabled();
+  const effective = applyLegacyBuilder(options, legacyBuilder);
+  const envOverrides = legacyBuilder
+    ? ({ DOCKER_BUILDKIT: "0" } as NodeJS.ProcessEnv)
+    : undefined;
+  // The local CLI host takes its env from process.env, so scope the override
+  // to this call. Remote hosts get it via the injected host instead.
+  const previousBuildkit = process.env.DOCKER_BUILDKIT;
+  if (envOverrides) {
+    process.env.DOCKER_BUILDKIT = "0";
+  }
+  try {
+    return await withRemoteCliHost(
+      options.workspaceFolder,
+      () => vendor().launch(effective, providedIdLabels, disposables),
+      envOverrides,
+    );
+  } finally {
+    if (envOverrides) {
+      if (previousBuildkit === undefined) {
+        delete process.env.DOCKER_BUILDKIT;
+      } else {
+        process.env.DOCKER_BUILDKIT = previousBuildkit;
+      }
+    }
+  }
+}
+
+export function applyLegacyBuilder(
+  options: ProvisionOptions,
+  legacy: boolean,
+): ProvisionOptions {
+  return legacy ? { ...options, useBuildKit: "never" } : options;
 }
 
 /**
@@ -81,7 +114,23 @@ export function formatProvisionFailure(
     : "";
   const stderr = orig?.stderr ? `\n[stderr]\n${String(orig.stderr)}` : "";
   const stdout = orig?.stdout ? `\n[stdout]\n${String(orig.stdout)}` : "";
-  return `${failureMessage}: ${head}${cmd}${cmdOutput}${stderr}${stdout}`;
+  const text = `${failureMessage}: ${head}${cmd}${cmdOutput}${stderr}${stdout}`;
+  return text + composeFsReadHint(text);
+}
+
+/**
+ * Docker Compose may refuse to read a Dockerfile outside the build context
+ * (the feature-extended Dockerfile the CLI generates in its cache). Compose
+ * spends this as "additional privileges requested: pass --allow=fs.read=...",
+ * which says nothing actionable to a user. Append the two fixes.
+ */
+function composeFsReadHint(text: string): string {
+  if (!/additional privileges requested/i.test(text)) return "";
+  if (!/fs\.read/i.test(text)) return "";
+  return (
+    "\n[hint] Docker Compose blocked reading a generated Dockerfile outside the build context. " +
+    "Update Docker Compose, or set artizo.useLegacyBuilder to true, then rebuild."
+  );
 }
 
 /**
@@ -122,7 +171,7 @@ export interface ProvisionOptions {
 // probe (re-run on config change). wslc has no buildx subcommand, so
 // withDefaults forces useBuildKit 'never' for wslc to skip the vendored
 // CLI's `<dockerPath> buildx version` probe (exits 1, dumps ~35 help lines).
-import { getDockerPath, isWslcRuntime } from "../docker/execPolicy.js";
+import { getDockerPath, isLegacyBuilderEnabled, isWslcRuntime } from "../docker/execPolicy.js";
 
 const defaults: Record<string, unknown> = {
   logLevel: 1,

@@ -199,6 +199,41 @@ describe('PortForwarder', () => {
       );
     });
 
+    it('records the container host for a "host:port" target', async () => {
+      const forwarded = await forwarder.forwardPort(
+        5432,
+        5432,
+        undefined,
+        'config',
+        'db'
+      );
+
+      expect(forwarded.containerHost).toBe('db');
+      expect(forwarder.getForwardedPorts()).toEqual([
+        expect.objectContaining({ containerPort: 5432, containerHost: 'db' }),
+      ]);
+    });
+
+    it('allows the same port on different container hosts', async () => {
+      await forwarder.forwardPort(5432, 5432, undefined, 'config', 'db');
+      await forwarder.forwardPort(5432, 5432, undefined, 'config', 'cache');
+
+      expect(forwarder.getForwardedPorts()).toHaveLength(2);
+      await expect(
+        forwarder.forwardPort(5432, 5432, undefined, 'config', 'db')
+      ).rejects.toThrow('db:5432 is already forwarded');
+    });
+
+    it('treats localhost as the same target as a bare port', async () => {
+      await forwarder.forwardPort(1234);
+
+      await expect(
+        forwarder.forwardPort(1234, 1234, undefined, 'config', 'localhost')
+      ).rejects.toThrow('Port 1234 is already forwarded');
+      expect(forwarder.getForwardedPorts()).toHaveLength(1);
+      expect(forwarder.getForwardedPorts()[0].containerHost).toBeUndefined();
+    });
+
     it('throws if forwarder is disposed', async () => {
       forwarder.dispose();
 
@@ -413,6 +448,25 @@ describe('PortForwarder', () => {
       expect(mockSpawn).toHaveBeenCalledWith(
         'docker',
         expect.arrayContaining(['exec', '-i', 'test-container', 'node', '-e', expect.stringContaining('createConnection(3000')]),
+        { stdio: ['pipe', 'pipe', 'pipe'] }
+      );
+    });
+
+    it('connects the relay to the container-side host', async () => {
+      await forwarder.forwardPort(5432, 5432, undefined, 'config', 'db');
+
+      const mockChild = createMockChildProcess();
+      mockSpawn.mockReturnValue(mockChild.process);
+
+      const socket = createMockSocket();
+      mockServer.connectionHandler!(socket);
+      await flush();
+
+      expect(mockSpawn).toHaveBeenCalledWith(
+        'docker',
+        expect.arrayContaining([
+          expect.stringContaining('createConnection(5432,"db"'),
+        ]),
         { stdio: ['pipe', 'pipe', 'pipe'] }
       );
     });

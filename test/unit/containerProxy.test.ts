@@ -21,7 +21,6 @@ vi.mock("vscode", () => ({
 }));
 
 import {
-  decodeSshAuthority,
   stableMetaPath,
   stablePidPath,
   startRelayDaemon,
@@ -111,164 +110,7 @@ function makeFakeExecServer(opts: {
   return server;
 }
 
-/** Build a valid ssh-remote+<hex> authority from a hostName/user object. */
-function makeSshAuthority(hostName: string, user: string): string {
-  const json = JSON.stringify({ hostName, user });
-  const hex = Buffer.from(json, "utf-8").toString("hex");
-  return `ssh-remote+${hex}`;
-}
-
 describe("containerProxy", () => {
-  describe("decodeSshAuthority", () => {
-    it("decodes a valid ssh-remote authority", () => {
-      const authority = makeSshAuthority("34.136.190.14", "dev");
-      const result = decodeSshAuthority(authority);
-      expect(result).toEqual({
-        sshHost: "34.136.190.14",
-        sshUser: "dev",
-        sshPort: 22,
-      });
-    });
-
-    it("returns undefined for undefined input", () => {
-      expect(decodeSshAuthority(undefined)).toBeUndefined();
-    });
-
-    it("returns undefined for non-ssh scheme", () => {
-      expect(decodeSshAuthority("wsl+abcdef")).toBeUndefined();
-      expect(decodeSshAuthority("attached-container+abcdef")).toBeUndefined();
-    });
-
-    it("returns undefined for authority without + separator", () => {
-      expect(decodeSshAuthority("ssh-remote")).toBeUndefined();
-    });
-
-    it("returns undefined for empty hex", () => {
-      // An invalid hex-JSON authority that doesn't look like a plain form
-      // (e.g. contains only whitespace) returns undefined.
-      expect(decodeSshAuthority("ssh-remote+   ")).toBeUndefined();
-    });
-
-    it("returns undefined for JSON missing hostName", () => {
-      const json = JSON.stringify({ user: "dev" });
-      const hex = Buffer.from(json, "utf-8").toString("hex");
-      expect(decodeSshAuthority(`ssh-remote+${hex}`)).toBeUndefined();
-    });
-
-    it("falls back to OS username when user is missing", () => {
-      const json = JSON.stringify({ hostName: "1.2.3.4" });
-      const hex = Buffer.from(json, "utf-8").toString("hex");
-      const result = decodeSshAuthority(`ssh-remote+${hex}`);
-      expect(result).toEqual({
-        sshHost: "1.2.3.4",
-        sshUser: os.userInfo().username,
-        sshPort: 22,
-      });
-    });
-
-    it("returns undefined for non-string hostName", () => {
-      const json = JSON.stringify({ hostName: 123, user: "dev" });
-      const hex = Buffer.from(json, "utf-8").toString("hex");
-      expect(decodeSshAuthority(`ssh-remote+${hex}`)).toBeUndefined();
-    });
-
-    it("handles ssh-remote fork variants (ssh-remote-foo)", () => {
-      const authority = makeSshAuthority("10.0.0.1", "root");
-      // Replace scheme prefix with a fork variant
-      const forkAuthority = authority.replace("ssh-remote+", "ssh-remote-foo+");
-      expect(decodeSshAuthority(forkAuthority)).toEqual({
-        sshHost: "10.0.0.1",
-        sshUser: "root",
-        sshPort: 22,
-      });
-    });
-
-    it("decodes a plain user@host authority", () => {
-      expect(decodeSshAuthority("ssh-remote+dev@example.com")).toEqual({
-        sshHost: "example.com",
-        sshUser: "dev",
-        sshPort: 22,
-      });
-    });
-
-    it("decodes a plain host authority with no user", () => {
-      const result = decodeSshAuthority("ssh-remote+example.com");
-      expect(result?.sshHost).toBe("example.com");
-      expect(result?.sshUser).toBe(os.userInfo().username);
-    });
-
-    it("decodes a plain user@host:port authority", () => {
-      expect(decodeSshAuthority("ssh-remote+dev@host.example:2222")).toEqual({
-        sshHost: "host.example",
-        sshUser: "dev",
-        sshPort: 2222,
-      });
-    });
-
-    it("decodes a plain host:port authority with no user", () => {
-      const result = decodeSshAuthority("ssh-remote+host.example:2222");
-      expect(result?.sshHost).toBe("host.example");
-      expect(result?.sshUser).toBe(os.userInfo().username);
-      expect(result?.sshPort).toBe(2222);
-    });
-
-    it("decodes a plain user@host authority with leading whitespace", () => {
-      expect(decodeSshAuthority("ssh-remote+ dev@example.com")).toEqual({
-        sshHost: "example.com",
-        sshUser: "dev",
-        sshPort: 22,
-      });
-    });
-
-    it("unescapes \\xNN sequences for uppercase hostnames", () => {
-      // VS Code lowercases the authority; uppercase letters are escaped.
-      const host = "MyHost.example";
-      const escaped = host.replace(
-        /[A-Z]/g,
-        (ch) => `\\x${ch.charCodeAt(0).toString(16).toLowerCase()}`,
-      );
-      expect(decodeSshAuthority(`ssh-remote+dev@${escaped}`)).toEqual({
-        sshHost: "MyHost.example",
-        sshUser: "dev",
-        sshPort: 22,
-      });
-    });
-
-    it("returns undefined for a plain authority without a host", () => {
-      expect(decodeSshAuthority("ssh-remote+")).toBeUndefined();
-    });
-
-    it("decodes a port from hex-JSON authority", () => {
-      const json = JSON.stringify({
-        hostName: "1.2.3.4",
-        user: "dev",
-        port: 2222,
-      });
-      const hex = Buffer.from(json, "utf-8").toString("hex");
-      expect(decodeSshAuthority(`ssh-remote+${hex}`)).toEqual({
-        sshHost: "1.2.3.4",
-        sshUser: "dev",
-        sshPort: 2222,
-      });
-    });
-
-    it("falls back to port 22 when hex-JSON port is missing", () => {
-      const json = JSON.stringify({ hostName: "1.2.3.4", user: "dev" });
-      const hex = Buffer.from(json, "utf-8").toString("hex");
-      expect(decodeSshAuthority(`ssh-remote+${hex}`)?.sshPort).toBe(22);
-    });
-
-    it("ignores a non-numeric port in hex-JSON", () => {
-      const json = JSON.stringify({
-        hostName: "1.2.3.4",
-        user: "dev",
-        port: "bogus",
-      });
-      const hex = Buffer.from(json, "utf-8").toString("hex");
-      expect(decodeSshAuthority(`ssh-remote+${hex}`)?.sshPort).toBe(22);
-    });
-  });
-
   describe("startRelayDaemon", () => {
     const daemonSource = "// relay daemon test source";
     let daemonPath: string;
@@ -281,9 +123,6 @@ describe("containerProxy", () => {
 
     function makeIdentity(workspacePath: string): StableWorkspaceIdentity {
       return {
-        sshHost: "34.136.190.14",
-        sshUser: "dev",
-        sshPort: 22,
         hostWorkspacePath: "/home/dev/app",
         workspacePath,
       };

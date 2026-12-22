@@ -12,6 +12,7 @@ const { mockSpawn, mockCreateServer, mockFs } = vi.hoisted(() => ({
     appendFileSync: vi.fn(),
     writeFileSync: vi.fn(),
     unlinkSync: vi.fn(),
+    mkdirSync: vi.fn(),
   },
 }));
 vi.mock("node:child_process", () => ({ spawn: mockSpawn }));
@@ -75,6 +76,10 @@ describe("relayDaemon", () => {
         expect(mockCreateServer).toHaveBeenCalledWith(
           { pauseOnConnect: true },
           expect.any(Function),
+        );
+        expect(mockFs.mkdirSync).toHaveBeenCalledWith(
+          "/tmp/.artizo/relays",
+          { recursive: true },
         );
         expect(server.listen).toHaveBeenCalledWith(
           0,

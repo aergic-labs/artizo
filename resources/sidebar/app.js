@@ -177,7 +177,8 @@ function renderPorts(ports) {
   (ports || []).forEach((p, i) => {
     const row = el("div", "list-row port-row");
     const text = el("span");
-    text.textContent = p.label ? `${p.port} (${p.label})` : `${p.port}`;
+    const target = p.host ? `${p.host}:${p.port}` : `${p.port}`;
+    text.textContent = p.label ? `${target} (${p.label})` : target;
     const rm = el("button", "btn small");
     rm.textContent = "Remove";
     rm.dataset.action = "removePort";
@@ -598,10 +599,12 @@ const handlers = {
   },
 
   addPort() {
-    const port = parseInt(document.getElementById("port-input")?.value);
+    const raw = (document.getElementById("port-input")?.value || "").trim();
     const label = document.getElementById("port-label-input")?.value || "";
-    if (port) {
-      post({ type: "addPort", port, label });
+    const hostMatch = raw.match(/^(.+):(\d+)$/);
+    const port = hostMatch ? parseInt(hostMatch[2], 10) : parseInt(raw, 10);
+    if (Number.isInteger(port) && port >= 1 && port <= 65535) {
+      post({ type: "addPort", port, host: hostMatch ? hostMatch[1] : undefined, label });
       document.getElementById("port-input").value = "";
       document.getElementById("port-label-input").value = "";
     }
@@ -812,6 +815,13 @@ const messageHandlers = {
 
   updateVolumes(msg) {
     renderVolumes(msg.volumes);
+  },
+
+  hostInfo(msg) {
+    const el = document.getElementById("host-info");
+    if (!el) return;
+    el.textContent = `${msg.hostname} (${msg.os})`;
+    el.title = `Docker host: ${msg.hostname} (${msg.os})`;
   },
 
   expandSection(msg) {

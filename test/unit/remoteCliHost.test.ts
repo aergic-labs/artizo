@@ -43,6 +43,45 @@ function makeExecServer() {
   return { es, spawn };
 }
 
+describe("RemoteCliHost missing files", () => {
+  beforeEach(() => agentExec.mockReset());
+
+  it("isFile returns false when the stat fails with MISSING", async () => {
+    const { es } = makeExecServer();
+    (es.fs as any).stat = async () => {
+      const err = new Error("stat failed") as Error & { status?: number };
+      err.status = 2;
+      throw err;
+    };
+    const host = await createRemoteCliHost(es, "/home/u/ws");
+
+    expect(await host.isFile("/home/u/ws/.env")).toBe(false);
+    expect(await host.isFolder("/home/u/ws/.env")).toBe(false);
+  });
+
+  it("readFile throws ENOENT when the exec server reports MISSING", async () => {
+    const { es } = makeExecServer();
+    (es.fs as any).read = async () => {
+      throw new Error("getFile /home/u/ws/.env failed: 2");
+    };
+    const host = await createRemoteCliHost(es, "/home/u/ws");
+
+    await expect(host.readFile("/home/u/ws/.env")).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+  });
+
+  it("readFile rethrows non-missing errors", async () => {
+    const { es } = makeExecServer();
+    (es.fs as any).read = async () => {
+      throw new Error("getFile /x failed: 4");
+    };
+    const host = await createRemoteCliHost(es, "/home/u/ws");
+
+    await expect(host.readFile("/x")).rejects.toThrow("failed: 4");
+  });
+});
+
 describe("RemoteCliHost with the agent", () => {
   beforeEach(() => agentExec.mockReset());
 

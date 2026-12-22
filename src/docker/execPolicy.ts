@@ -19,6 +19,7 @@
 
 import * as vscode from "vscode";
 import { execFilePromise } from "../utils/dockerUtils.js";
+import { getActiveExecServer } from "../remote/execServerCache";
 
 export type RuntimeKind = "docker" | "wslc";
 
@@ -39,6 +40,16 @@ export function isWslcRuntime(): boolean {
 }
 
 /**
+ * Legacy Docker builder opt-in (setting artizo.useLegacyBuilder). Read live
+ * like the docker paths. Applies to every build, not just Compose.
+ */
+export function isLegacyBuilderEnabled(): boolean {
+  return vscode.workspace
+    .getConfiguration("artizo")
+    .get<boolean>("useLegacyBuilder", false);
+}
+
+/**
  * Format string for `ps`/`volume ls` JSON-per-line output. wslc accepts
  * `json`, docker accepts the Go template `{{json .}}`. Both produce one
  * JSON object per line; parseContainerList/JSON.parse handle either.
@@ -52,6 +63,11 @@ export function listJsonFormat(): string {
  *  docker path. */
 export function getDockerPath(): string {
   const config = vscode.workspace.getConfiguration("artizo");
+  // Remote window: docker runs on the SSH host via the ExecServer, so use the
+  // remote path, not the apex's.
+  if (getActiveExecServer()) {
+    return config.get<string>("dockerRemotePath", "docker");
+  }
   if (isWslcRuntime()) {
     return config.get<string>("wslcPath", "wslc");
   }

@@ -25,6 +25,7 @@ import { ContainerService } from "./containerService";
 import { VolumeService } from "./volumeService";
 import { ConfigEditService } from "./configEditService";
 import { AiAssistController } from "./aiAssistController";
+import { getDockerHostInfo, type HostInfo } from "./hostInfo";
 import { getHostWorkspaceFolder } from "../utils/uriUtils";
 import type { Host } from "../host/host";
 import { detectPlatformName } from "../platform/index.js";
@@ -74,6 +75,7 @@ export class SidebarProvider
   private readonly volumeService: VolumeService;
   private readonly configEdit: ConfigEditService;
   private readonly ai: AiAssistController;
+  private _hostInfo?: HostInfo;
 
   constructor(
     private readonly extensionUri: vscode.Uri,
@@ -192,10 +194,23 @@ export class SidebarProvider
 
   /** Load config, containers, volumes, and commands. Called on first visibility. */
   private loadData(): void {
+    void this.refreshHostInfo();
     this.configEdit.loadConfig();
     this.refreshContainers();
     this.refreshVolumes();
     void this.refreshCommands();
+  }
+
+  /** Push the Docker host's machine name and OS to the webview. */
+  async refreshHostInfo(): Promise<void> {
+    if (!this._hostInfo) {
+      try {
+        this._hostInfo = await getDockerHostInfo();
+      } catch {
+        return;
+      }
+    }
+    this.postMessage({ type: "hostInfo", ...this._hostInfo });
   }
 
   dispose(): void {
@@ -271,7 +286,7 @@ export class SidebarProvider
       this.configEdit.toggleSoftware(m.featureRef, m.enabled),
     toggleOption: (m) =>
       this.configEdit.toggleOption(m.feature, m.enabled, m.mountPath),
-    addPort: (m) => this.configEdit.addPort(m.port, m.label),
+    addPort: (m) => this.configEdit.addPort(m.port, m.label, m.host),
     removePort: (m) => this.configEdit.removePort(m.index),
     addExtension: (m) => this.configEdit.addExtension(m.extensionId),
     removeExtension: (m) => this.configEdit.removeExtension(m.index),

@@ -212,6 +212,32 @@ describe("extractToggles", () => {
     ]);
   });
 
+  it("folds localhost entries into the bare port", () => {
+    const toggles = extractToggles({
+      forwardPorts: [1234, "localhost:1234"],
+    });
+
+    expect(toggles.forwardPorts).toEqual([
+      { port: 1234, label: "" },
+      { port: 1234, label: "" },
+    ]);
+  });
+
+  it("parses host:port entries and portsAttributes labels", () => {
+    const toggles = extractToggles({
+      forwardPorts: ["db:5432", 3000],
+      portsAttributes: {
+        "5432": { label: "Postgres" },
+        "3000": { label: "Web" },
+      },
+    });
+
+    expect(toggles.forwardPorts).toEqual([
+      { port: 5432, host: "db", label: "Postgres" },
+      { port: 3000, label: "Web" },
+    ]);
+  });
+
   it("handles empty or missing mounts", () => {
     const e1 = extractToggles({ mounts: [] });
     expect(e1.mountHome).toBe(false);
@@ -808,6 +834,7 @@ describe("SidebarProvider.handleMessage", () => {
     expect((provider as any).configEdit.addPort).toHaveBeenCalledWith(
       3000,
       "web",
+      undefined,
     );
   });
 

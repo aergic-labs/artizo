@@ -41,6 +41,7 @@ function vendorRunWithCLIHost(): (<T>(host: unknown, fn: () => T) => T) | undefi
 export async function withRemoteCliHost<T>(
   cwd: string,
   fn: () => Promise<T>,
+  extraEnv?: NodeJS.ProcessEnv,
 ): Promise<T> {
   const execServer = getActiveExecServer();
   if (!execServer) {
@@ -58,7 +59,7 @@ export async function withRemoteCliHost<T>(
 
   let host: RemoteCliHost;
   try {
-    host = await getOrCreateRemoteCliHost(execServer, cwd);
+    host = await getOrCreateRemoteCliHost(execServer, cwd, extraEnv);
   } catch (err: unknown) {
     getLogger().warn(
       `[cliHost] cannot build RemoteCliHost: ${err instanceof Error ? err.message : String(err)}`,

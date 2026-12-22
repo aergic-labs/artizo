@@ -18,6 +18,7 @@
 
 import * as net from "node:net";
 import * as fs from "node:fs";
+import * as path from "node:path";
 import { spawn } from "node:child_process";
 
 export interface RelayConfig {
@@ -78,6 +79,11 @@ export function startRelay(config: RelayConfig): void {
   );
 
   process.title = "artizo-remote-ssh-helper";
+
+  // Both launchers (extension and heal) point us at
+  // /tmp/.artizo/relays/<hash>.{pid,meta.json}, which no one else creates.
+  // Fail here, before listening, rather than losing the writes later.
+  fs.mkdirSync(path.dirname(metaFile), { recursive: true });
 
   let consecutiveFailures = 0;
   let idleTimer: ReturnType<typeof setTimeout> | undefined;

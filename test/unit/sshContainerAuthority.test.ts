@@ -11,9 +11,8 @@ vi.mock("vscode", () => ({
   },
 }));
 
-const { mockStartRelayDaemon, mockDecodeSshAuthority } = vi.hoisted(() => ({
+const { mockStartRelayDaemon } = vi.hoisted(() => ({
   mockStartRelayDaemon: vi.fn(),
-  mockDecodeSshAuthority: vi.fn(),
 }));
 
 vi.mock("../../src/remote/containerProxy", async () => {
@@ -22,7 +21,6 @@ vi.mock("../../src/remote/containerProxy", async () => {
   >("../../src/remote/containerProxy");
   return {
     ...actual,
-    decodeSshAuthority: mockDecodeSshAuthority,
     startRelayDaemon: mockStartRelayDaemon,
   };
 });
@@ -30,14 +28,14 @@ vi.mock("../../src/remote/containerProxy", async () => {
 import {
   buildContainerAuthority,
   startRelayForContainer,
-} from "../../src/remote/state4Authority";
+} from "../../src/remote/sshContainerAuthority";
 import { ExecutionTier } from "../../src/host/state";
 import type { ExecServer } from "../../src/remote/execServerBridge";
 import type { ProductInfo } from "../../src/remote/productInfo";
 import type { StableWorkspaceIdentity } from "../../src/remote/containerProxy";
 import type { WorkflowUI } from "../../src/workflows/types";
 
-const SSH = { sshHost: "34.136.190.14", sshUser: "dev", sshPort: 22 };
+const PARENT = "ssh-remote+abc123";
 const PRODUCT = {
   serverDataFolderName: ".kiro-server",
   commit: "abc123",
@@ -62,14 +60,12 @@ function decodePayload(authority: string): Record<string, unknown> {
 
 beforeEach(() => {
   mockStartRelayDaemon.mockReset();
-  mockDecodeSshAuthority.mockReset();
   mockStartRelayDaemon.mockResolvedValue({
     port: 54321,
     metaFile: "/tmp/.artizo/relays/x.meta.json",
     pidFile: "/tmp/.artizo/relays/x.pid",
     pid: 4242,
   });
-  mockDecodeSshAuthority.mockReturnValue(SSH);
 });
 
 describe("buildContainerAuthority — local tier", () => {
@@ -103,7 +99,7 @@ describe("buildContainerAuthority — devcontainer over SSH", () => {
     id: "/home/dev/proj",
     tier: ExecutionTier.RemoteSSH,
     owner: "ui" as const,
-    remoteAuthority: "ssh-remote+abc123",
+    remoteAuthority: PARENT,
     workspaceFolder: "/home/dev/proj",
     workspacePath: "/workspaces/proj",
     dockerPath: "docker",
@@ -121,24 +117,21 @@ describe("buildContainerAuthority — devcontainer over SSH", () => {
       productInfo: PRODUCT,
     });
 
-    expect(authority.endsWith("@ssh-remote+abc123")).toBe(true);
+    expect(authority.endsWith(`@${PARENT}`)).toBe(true);
     expect(decodePayload(authority)).toEqual({
-      proxy: true,
-      sshHost: SSH.sshHost,
-      sshUser: SSH.sshUser,
-      sshPort: SSH.sshPort,
+      v: 1,
+      via: PARENT,
       hostWorkspacePath: "/home/dev/proj",
       workspacePath: "/workspaces/proj",
     });
     expect(mockStartRelayDaemon).toHaveBeenCalledTimes(1);
   });
 
-  it("throws when the SSH authority cannot be decoded", async () => {
-    mockDecodeSshAuthority.mockReturnValue(undefined);
-
+  it("throws when the window has no SSH authority", async () => {
     await expect(
       buildContainerAuthority({
         ...base,
+        remoteAuthority: undefined,
         containerId: "abc",
         containerPort: 1,
         installPath: "/tmp/server",
@@ -147,7 +140,7 @@ describe("buildContainerAuthority — devcontainer over SSH", () => {
         execServer: makeExecServer(),
         productInfo: PRODUCT,
       }),
-    ).rejects.toThrow(/could not decode SSH authority/i);
+    ).rejects.toThrow(/no SSH authority/i);
   });
 
   it("throws when the relay must start but the ExecServer is missing", async () => {
@@ -178,9 +171,6 @@ describe("buildContainerAuthority — devcontainer over SSH", () => {
 
 describe("startRelayForContainer", () => {
   const identity: StableWorkspaceIdentity = {
-    sshHost: SSH.sshHost,
-    sshUser: SSH.sshUser,
-    sshPort: SSH.sshPort,
     hostWorkspacePath: "/home/dev/proj",
     workspacePath: "/workspaces/proj",
   };

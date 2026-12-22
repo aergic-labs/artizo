@@ -17,7 +17,7 @@ import * as vscode from "vscode";
 import { getPlatformAdapter } from "../platform";
 import { getLogger } from "../utils/logger";
 import { getTier, ExecutionTier } from "../host/state";
-import { buildContainerAuthority } from "../remote/state4Authority";
+import { buildContainerAuthority } from "../remote/sshContainerAuthority";
 import { getProductInfo, type ProductInfo } from "../remote/productInfo";
 import { readConfigFileText, writeTempConfigFile } from "../config/configFileIO";
 import type { ExecServer } from "../remote/execServerBridge";
@@ -402,8 +402,8 @@ export async function buildAuthorityAndOpen(params: {
   getLogger().info(`[postLaunch] openWindow returned: ${url}`);
 
   // Capture the folder we just opened for the Recent Folders list. Skip
-  // Remote SSH: the authority built there is the opaque `{ proxy: true, ... }`
-  // relay payload, not a stable reopenable key. The shared module's keyPrefix
+  // Remote SSH: the authority built there is the opaque container payload,
+  // not a stable reopenable key. The shared module's keyPrefix
   // keeps this history separate from zygos's SSH history.
   if (!isRemoteSsh) {
     try {

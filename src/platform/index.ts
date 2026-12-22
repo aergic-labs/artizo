@@ -7,7 +7,7 @@
  * Platform adapter factory.
  *
  * One unified `VSCodiumAdapter` handles every supported fork (VSCodium,
- * code-oss, VSCode-OSS, Trae, Devin, Antigravity, Qoder, Kiro, Bob),
+ * code-oss, VSCode-OSS, Trae, Devin, Antigravity, Qoder, Kiro, Bob, Cursor),
  * selected at runtime via `product.json` `applicationName`. The adapter
  * is bundled in every VSIX; detection happens at first call and the
  * result is cached. VSCodium is the catch-all fallback so the extension
@@ -47,6 +47,7 @@ export type PlatformName =
   | "Antigravity"
   | "Qoder"
   | "Bob"
+  | "Cursor"
   | "VSCodium";
 
 /**
@@ -76,6 +77,9 @@ export function detectPlatformName(): PlatformName {
     }
     if (appName.includes("bob")) {
       return "Bob";
+    }
+    if (appName.includes("cursor")) {
+      return "Cursor";
     }
   } catch {
     // product.json unreadable - fall through to VSCodium.

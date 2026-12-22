@@ -64,6 +64,8 @@ vi.mock("vscode", () => ({
     }),
     workspaceFolders: [{ uri: { fsPath: "/test/workspace" } }],
     onDidChangeConfiguration: vi.fn().mockReturnValue({ dispose: vi.fn() }),
+    onDidChangeWorkspaceFolders: vi.fn().mockReturnValue({ dispose: vi.fn() }),
+    getRemoteExecServer: vi.fn().mockResolvedValue(undefined),
   },
   Uri: {
     parse: (str: string) => ({ toString: () => str, fsPath: str }),
@@ -125,7 +127,15 @@ vi.mock("../../src/utils/constants", () => ({
   MANAGED_LABEL: "com.artizo.managed=true",
 }));
 
-import { activate, deactivate } from "../../src/extension";
+import { activate, deactivate, cacheExecServer } from "../../src/extension";
+import * as vscode from "vscode";
+import {
+  getActiveExecServer,
+  getExecServerUnavailable,
+  setActiveExecServer,
+  setExecServerUnavailable,
+} from "../../src/remote/execServerCache";
+import { ExecutionTier } from "../../src/host/state";
 
 function createMockContext(): any {
   return {
@@ -222,5 +232,104 @@ describe("extension deactivation", () => {
 
   it("does not throw when logger is not initialized", () => {
     expect(() => deactivate()).not.toThrow();
+  });
+});
+
+describe("cacheExecServer", () => {
+  beforeEach(() => {
+    setActiveExecServer(undefined);
+    setExecServerUnavailable(undefined);
+  });
+
+  it("caches the ExecServer for a zygos-remote parent", async () => {
+    const fake = { tcpConnect: vi.fn() } as any;
+    (vscode.workspace as any).getRemoteExecServer = vi
+      .fn()
+      .mockResolvedValue(fake);
+
+    await cacheExecServer({
+      tier: ExecutionTier.RemoteSSH,
+      owner: "ui",
+      remoteName: "zygos-remote",
+      remoteAuthority: "zygos-remote+abc",
+      extensionKind: 1,
+      parentRemote: undefined,
+    });
+
+    expect(getActiveExecServer()).toBeDefined();
+    expect(getActiveExecServer()?.tcpConnect).toBeTypeOf("function");
+  });
+
+  it("strips the chained parent before caching", async () => {
+    const fake = { tcpConnect: vi.fn() } as any;
+    const get = vi.fn().mockResolvedValue(fake);
+    (vscode.workspace as any).getRemoteExecServer = get;
+
+    await cacheExecServer({
+      tier: ExecutionTier.RemoteSSHDevContainer,
+      owner: "ui",
+      remoteName: "artizo-container",
+      remoteAuthority: "artizo-container+abc@zygos-remote+def",
+      extensionKind: 1,
+      parentRemote: "ssh-remote",
+    });
+
+    expect(get).toHaveBeenCalledWith("zygos-remote+def");
+    expect(getActiveExecServer()).toBeDefined();
+    expect(getActiveExecServer()?.tcpConnect).toBeTypeOf("function");
+  });
+
+  it("does nothing for a bare devcontainer authority", async () => {
+    const get = vi.fn().mockResolvedValue({});
+    (vscode.workspace as any).getRemoteExecServer = get;
+
+    await cacheExecServer({
+      tier: ExecutionTier.RemoteSSHDevContainer,
+      owner: "ui",
+      remoteName: "artizo-container",
+      remoteAuthority: "artizo-container+abc",
+      extensionKind: 1,
+      parentRemote: "ssh-remote",
+    });
+
+    expect(get).not.toHaveBeenCalled();
+    expect(getActiveExecServer()).toBeUndefined();
+  });
+
+  it("does nothing for a local window", async () => {
+    const get = vi.fn().mockResolvedValue({});
+    (vscode.workspace as any).getRemoteExecServer = get;
+
+    await cacheExecServer({
+      tier: ExecutionTier.LocalHost,
+      owner: "workspace",
+      remoteName: undefined,
+      remoteAuthority: undefined,
+      extensionKind: 2,
+      parentRemote: undefined,
+    });
+
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it("records a reason when the SSH extension returns no exec server", async () => {
+    (vscode.workspace as any).getRemoteExecServer = vi
+      .fn()
+      .mockResolvedValue(undefined);
+
+    await cacheExecServer({
+      tier: ExecutionTier.RemoteSSH,
+      owner: "ui",
+      remoteName: "kiro-ssh",
+      remoteAuthority: "kiro-ssh+abc",
+      extensionKind: 1,
+      parentRemote: undefined,
+    });
+
+    expect(getActiveExecServer()).toBeUndefined();
+    expect(getExecServerUnavailable()).toContain("kiro-ssh");
+    expect(getExecServerUnavailable()).toContain(
+      "does not support remote execution",
+    );
   });
 });

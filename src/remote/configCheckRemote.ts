@@ -23,6 +23,7 @@
  */
 
 import type { ExecServer } from "./execServerBridge";
+import { getDockerPath } from "../docker/execPolicy.js";
 import {
   hashDevcontainerJsonOnly,
   compareConfigHashes,
@@ -53,7 +54,7 @@ export async function remoteFindContainer(
     for (const label of ["artizo.local_folder", "devcontainer.local_folder"]) {
       const result = await remoteExec(
         execServer,
-        "docker",
+        getDockerPath(),
         [
           "ps",
           ...(all ? ["-a"] : []),
@@ -118,7 +119,7 @@ export async function checkContainerConfigRemote(
   // 1. Labels.
   const inspect = await remoteExec(
     execServer,
-    "docker",
+    getDockerPath(),
     ["inspect", containerId, "--format", "{{json .Config.Labels}}"],
     log,
   );

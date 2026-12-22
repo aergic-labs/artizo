@@ -19,6 +19,7 @@
 
 import * as path from "node:path";
 import type { ExecServer } from "./execServerBridge";
+import { getDockerPath } from "../docker/execPolicy.js";
 import {
   stableMetaPath,
   stablePidPath,
@@ -162,7 +163,7 @@ export async function healRelay(
   // 2. Verify the container is still present and running.
   const inspect = await remoteExec(
     execServer,
-    "docker",
+    getDockerPath(),
     ["inspect", relayMeta.containerId, "--format", "{{.State.Running}}"],
     log,
   );

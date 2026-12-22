@@ -28,8 +28,10 @@
       "description": "Container provisioning, credential forwarding, and dotfiles run commands derived from workspace and user configuration. Settings that feed executables or clone/run scripts are restricted until you trust the workspace.",
       "restrictedConfigurations": [
         "artizo.dockerPath",
+        "artizo.dockerRemotePath",
         "artizo.wslcPath",
         "artizo.useWslcIfInstalled",
+        "artizo.useLegacyBuilder",
         "artizo.dotfiles.repository",
         "artizo.dotfiles.installCommand",
         "artizo.dotfiles.targetPath",
@@ -478,6 +480,11 @@
           "description": "Path to the Docker executable. Used unless wslc wins the runtime gate (Windows + artizo.useWslcIfInstalled + wslc present).",
           "scope": "application"
         },
+        "artizo.dockerRemotePath": {
+          "type": "string",
+          "default": "docker",
+          "description": "Path to the Docker executable on the remote SSH host. Used when Artizo drives Docker on the remote through the ExecServer. Defaults to `docker`."
+        },
         "artizo.wslcPath": {
           "type": "string",
           "default": "wslc",
@@ -489,6 +496,11 @@
           "default": false,
           "description": "Opt-in: prefer wslc over Docker for devcontainer provisioning on Windows. wslc has no Compose runtime and cannot bind-mount WSL host paths (e.g. docker-in-docker); uncheck for those projects.",
           "scope": "application"
+        },
+        "artizo.useLegacyBuilder": {
+          "type": "boolean",
+          "default": false,
+          "description": "Build devcontainers with the legacy Docker builder instead of BuildKit. Slower, and BuildKit build contexts are not used."
         },
         "artizo.logLevel": {
           "type": "string",

@@ -49,7 +49,7 @@ vi.mock("../../src/workflows/reopenInContainer", () => ({
 vi.mock("../../src/workflows/rebuildContainer", () => ({
   rebuildContainerCore: mockRebuildCore,
 }));
-vi.mock("../../src/remote/state4Authority", () => ({
+vi.mock("../../src/remote/sshContainerAuthority", () => ({
   startRelayForContainer: mockStartRelayForContainer,
 }));
 vi.mock("../../src/remote/productInfo", () => ({
@@ -344,12 +344,12 @@ describe("RemoteAuthorityResolver", () => {
   });
 
   describe("getCanonicalURI", () => {
-    it("passes through non-State-4 authorities unchanged", () => {
+    it("passes through direct authorities unchanged", () => {
       const uri = vscode.Uri.parse("vscode-remote://dev-container+abc123/work");
       expect(resolver.getCanonicalURI(uri)).toBe(uri);
     });
 
-    it("returns a stable canonical authority for State 4 (dev-container)", () => {
+    it("returns a stable canonical authority for a devcontainer over SSH", () => {
       const inputPayload = {
         proxy: true,
         sshHost: "34.136.190.14",
@@ -390,7 +390,61 @@ describe("RemoteAuthorityResolver", () => {
       );
     });
 
-    it("returns a stable canonical authority for State 4 (attached-container)", () => {
+    it("passes v1 payloads through unchanged", () => {
+      const payload = {
+        v: 1,
+        via: "kiro-ssh+abc",
+        hostWorkspacePath: "/host/w",
+        workspacePath: "/w",
+      };
+      const authority = encodeAuthority(
+        SCHEME_DEV_CONTAINER,
+        JSON.stringify(payload),
+      );
+      const uri = vscode.Uri.parse(
+        `vscode-remote://${authority}@kiro-ssh+abc/w`,
+      );
+      expect(resolver.getCanonicalURI(uri)).toBe(uri);
+    });
+
+    it("passes v1 payloads with a zygos-remote parent through unchanged", () => {
+      const payload = {
+        v: 1,
+        via: "zygos-remote+abc",
+        hostWorkspacePath: "/host/w",
+        workspacePath: "/w",
+      };
+      const authority = encodeAuthority(
+        SCHEME_DEV_CONTAINER,
+        JSON.stringify(payload),
+      );
+      const uri = vscode.Uri.parse(
+        `vscode-remote://${authority}@zygos-remote+abc/w`,
+      );
+      expect(resolver.getCanonicalURI(uri)).toBe(uri);
+    });
+
+    it("preserves a zygos-remote parent on a legacy payload", () => {
+      const payload = {
+        proxy: true,
+        sshHost: "1.2.3.4",
+        sshUser: "u",
+        sshPort: 22,
+        hostWorkspacePath: "/h",
+        workspacePath: "/w",
+      };
+      const authority = encodeAuthority(
+        SCHEME_DEV_CONTAINER,
+        JSON.stringify(payload),
+      );
+      const uri = vscode.Uri.parse(
+        `vscode-remote://${authority}@zygos-remote+abc/w`,
+      );
+      const canonical = resolver.getCanonicalURI(uri);
+      expect(canonical.authority.endsWith("@zygos-remote+abc")).toBe(true);
+    });
+
+    it("returns a stable canonical authority for an attached container over SSH", () => {
       const inputPayload = {
         proxy: true,
         sshHost: "1.2.3.4",
@@ -585,9 +639,9 @@ describe("RemoteAuthorityResolver", () => {
       // forwardPort must be called for 8080, 5432, and 3000 (parsed from
       // "localhost:3000") with source "config", no label.
       const forwardCalls = mockForwardPort.mock.calls.map((c) => c);
-      expect(forwardCalls).toContainEqual([8080, 8080, undefined, "config"]);
-      expect(forwardCalls).toContainEqual([5432, 5432, undefined, "config"]);
-      expect(forwardCalls).toContainEqual([3000, 3000, undefined, "config"]);
+      expect(forwardCalls).toContainEqual([8080, 8080, undefined, "config", undefined]);
+      expect(forwardCalls).toContainEqual([5432, 5432, undefined, "config", undefined]);
+      expect(forwardCalls).toContainEqual([3000, 3000, undefined, "config", undefined]);
       expect(forwardCalls).toHaveLength(3);
       // The view must become visible.
       expect(mockExecuteCommand).toHaveBeenCalledWith(
@@ -628,9 +682,9 @@ describe("RemoteAuthorityResolver", () => {
       expect(mockRetarget).toHaveBeenCalledWith(containerId, `${installPath}/node`);
       // Re-forward config ports on the retargeted forwarder.
       const forwardCalls = mockForwardPort.mock.calls.map((c) => c);
-      expect(forwardCalls).toContainEqual([8080, 8080, undefined, "config"]);
-      expect(forwardCalls).toContainEqual([5432, 5432, undefined, "config"]);
-      expect(forwardCalls).toContainEqual([3000, 3000, undefined, "config"]);
+      expect(forwardCalls).toContainEqual([8080, 8080, undefined, "config", undefined]);
+      expect(forwardCalls).toContainEqual([5432, 5432, undefined, "config", undefined]);
+      expect(forwardCalls).toContainEqual([3000, 3000, undefined, "config", undefined]);
       // firstForwarderInstance is the one used by the resolver (stable reference).
       expect(mockPortViewRegister).toHaveBeenCalledWith(
         mockContext,
@@ -676,9 +730,9 @@ describe("RemoteAuthorityResolver", () => {
       // The forwarder from the resolving window died with that host, so the
       // configured ports are forwarded again here.
       const forwardCalls = mockForwardPort.mock.calls;
-      expect(forwardCalls).toContainEqual([8080, 8080, undefined, "config"]);
-      expect(forwardCalls).toContainEqual([5432, 5432, undefined, "config"]);
-      expect(forwardCalls).toContainEqual([3000, 3000, undefined, "config"]);
+      expect(forwardCalls).toContainEqual([8080, 8080, undefined, "config", undefined]);
+      expect(forwardCalls).toContainEqual([5432, 5432, undefined, "config", undefined]);
+      expect(forwardCalls).toContainEqual([3000, 3000, undefined, "config", undefined]);
     });
 
     it("ensurePortsForAttachedWindow is a no-op without a remote authority", async () => {
@@ -711,7 +765,7 @@ describe("RemoteAuthorityResolver", () => {
       expect(result.type).toBe("success");
 
       const forwardCalls = mockForwardPort.mock.calls.map((c) => c);
-      expect(forwardCalls).toContainEqual([8080, 8080, undefined, "config"]);
+      expect(forwardCalls).toContainEqual([8080, 8080, undefined, "config", undefined]);
       // The object entry must not be forwarded under any label.
       expect(forwardCalls).toHaveLength(1);
       expect(forwardCalls.some((c) => c[2] === "DB")).toBe(false);
@@ -737,7 +791,7 @@ describe("RemoteAuthorityResolver", () => {
       expect(result.type).toBe("success");
 
       const forwardCalls = mockForwardPort.mock.calls.map((c) => c);
-      expect(forwardCalls).toEqual([[8080, 8080, undefined, "config"]]);
+      expect(forwardCalls).toEqual([[8080, 8080, undefined, "config", undefined]]);
     });
   });
 
@@ -894,7 +948,7 @@ describe("RemoteAuthorityResolver - devcontainer-over-SSH proxy path", () => {
     // The relay is a dumb pipe, so the apex passes the container token.
     expect(result.authority.connectionToken).toBe(TOKEN);
     expect(mockStartExecServerBridge).toHaveBeenCalledWith(
-      execServer,
+      expect.objectContaining({ tcpConnect: expect.any(Function) }),
       "127.0.0.1",
       4444,
     );
@@ -921,6 +975,46 @@ describe("RemoteAuthorityResolver - devcontainer-over-SSH proxy path", () => {
 
     const result = await resolver.resolve(authority);
     expect(result.type).toBe("success");
+  });
+
+  it("uses the carried via authority as the ExecServer parent", async () => {
+    const execServer = makeProxyExecServer({
+      meta: relayMeta(4444),
+      live: true,
+    });
+    const getExecServer = vi.fn().mockResolvedValue(execServer);
+    (vscode.workspace as any).getRemoteExecServer = getExecServer;
+    const authority = proxyAuthority({
+      v: 1,
+      via: "kiro-ssh+abcdef",
+      hostWorkspacePath: "/home/dev/proj",
+      workspacePath: "/workspaces",
+    });
+
+    const result = await resolver.resolve(authority);
+
+    expect(result.type).toBe("success");
+    expect(getExecServer).toHaveBeenCalledWith("kiro-ssh+abcdef");
+  });
+
+  it("uses a zygos-remote via authority as the ExecServer parent", async () => {
+    const execServer = makeProxyExecServer({
+      meta: relayMeta(4444),
+      live: true,
+    });
+    const getExecServer = vi.fn().mockResolvedValue(execServer);
+    (vscode.workspace as any).getRemoteExecServer = getExecServer;
+    const authority = proxyAuthority({
+      v: 1,
+      via: "zygos-remote+abcdef",
+      hostWorkspacePath: "/home/dev/proj",
+      workspacePath: "/workspaces",
+    });
+
+    const result = await resolver.resolve(authority);
+
+    expect(result.type).toBe("success");
+    expect(getExecServer).toHaveBeenCalledWith("zygos-remote+abcdef");
   });
 
   it("returns error when no ExecServer is available", async () => {
@@ -992,7 +1086,7 @@ describe("RemoteAuthorityResolver - devcontainer-over-SSH proxy path", () => {
     expect(result.type).toBe("success");
     expect(mockHealRelay).toHaveBeenCalled();
     expect(mockStartExecServerBridge).toHaveBeenCalledWith(
-      execServer,
+      expect.objectContaining({ tcpConnect: expect.any(Function) }),
       "127.0.0.1",
       5555,
     );

@@ -79,6 +79,7 @@ async function featuresResolveDependencies({
 		allowedCrossOriginAuthHosts,
 		ociAuthHardening,
 		ociAuthDiagnostics: createOCIAuthDiagnostics(),
+		ociAuthLookupKind: 'feature' as 'feature',
 	};
 
 	const cwd = workspaceFolder || process.cwd();
@@ -99,7 +100,7 @@ async function featuresResolveDependencies({
 		process.exit(1);
 	}
 
-	const { lockfile } = await readLockfile(config);
+	const { lockfile } = await readLockfile(config, params.cliHost);
 	const processFeature = async (_userFeature: DevContainerFeature) => {
 		return await processFeatureIdentifier(params, configPath, workspaceFolder, _userFeature, lockfile);
 	};

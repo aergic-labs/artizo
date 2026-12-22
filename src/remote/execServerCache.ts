@@ -15,6 +15,7 @@
 import type { ExecServer } from "./execServerBridge";
 
 let _active: ExecServer | undefined;
+let _unavailableReason: string | undefined;
 
 export function setActiveExecServer(execServer: ExecServer | undefined): void {
   _active = execServer;
@@ -22,4 +23,17 @@ export function setActiveExecServer(execServer: ExecServer | undefined): void {
 
 export function getActiveExecServer(): ExecServer | undefined {
   return _active;
+}
+
+/**
+ * Record why the remote ExecServer is unavailable in an SSH-class window.
+ * Cleared when an ExecServer is set. Read by the docker helpers so they fail
+ * with a clear message instead of silently running on the local machine.
+ */
+export function setExecServerUnavailable(reason: string | undefined): void {
+  _unavailableReason = reason;
+}
+
+export function getExecServerUnavailable(): string | undefined {
+  return _unavailableReason;
 }

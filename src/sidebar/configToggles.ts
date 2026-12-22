@@ -11,7 +11,8 @@
  * independently testable without VS Code or Docker mocks.
  */
 
-import type { ConfigToggles, SoftwareFeature } from "./messages";
+import type { ConfigToggles, PortEntry, SoftwareFeature } from "./messages";
+import { normalizeContainerHost } from "../ports/portTarget";
 
 /** A devcontainer.json mount entry with an artizoManaged tag. */
 interface ManagedMount extends Record<string, unknown> {
@@ -145,16 +146,39 @@ export function computeMountsToggle(
 export function extractToggles(raw: Record<string, unknown>): ConfigToggles {
   const runArgs = (raw.runArgs as string[]) || [];
   const mounts = (raw.mounts || raw.Mounts || []) as ManagedMount[];
-  const forwardPortsRaw = (raw.forwardPorts as (number | string)[]) || [];
-  const forwardPorts: { port: number; label: string }[] = forwardPortsRaw.map(
-    (p) => {
-      if (typeof p === "number") {
-        return { port: p, label: "" };
-      }
-      const num = parseInt(p, 10);
-      return { port: isNaN(num) ? 0 : num, label: "" };
-    },
-  );
+  const forwardPortsRaw = (raw.forwardPorts as unknown[]) || [];
+  // Labels live in portsAttributes, keyed by port. forwardPorts itself is
+  // numbers and "host:port" strings only.
+  const attributes = (raw.portsAttributes as Record<string, unknown>) || {};
+  const labelFor = (port: number): string => {
+    const attr = attributes[String(port)];
+    if (attr && typeof attr === "object") {
+      const label = (attr as Record<string, unknown>).label;
+      if (typeof label === "string") return label;
+    }
+    return "";
+  };
+  const forwardPorts: PortEntry[] = forwardPortsRaw.map((entry) => {
+    if (typeof entry === "number") {
+      return { port: entry, label: labelFor(entry) };
+    }
+    if (typeof entry !== "string") {
+      return { port: 0, label: "" };
+    }
+    const hostMatch = entry.match(/^(.+):(\d+)$/);
+    if (hostMatch) {
+      const port = Number(hostMatch[2]);
+      const host = normalizeContainerHost(hostMatch[1]);
+      return host
+        ? { port, host, label: labelFor(port) }
+        : { port, label: labelFor(port) };
+    }
+    const port = Number(entry);
+    if (Number.isInteger(port) && port > 0) {
+      return { port, label: labelFor(port) };
+    }
+    return { port: 0, label: "" };
+  });
   const extensions =
     ((
       (raw.customizations as Record<string, unknown>)?.vscode as Record<

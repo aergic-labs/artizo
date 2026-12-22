@@ -23,9 +23,15 @@ import { getLogger } from '../utils/logger.js';
 import { createServer, type Server, type Socket } from 'node:net';
 import { EventEmitter } from 'node:events';
 import { getDockerPath } from '../docker/execPolicy.js';
+import { normalizeContainerHost } from './portTarget.js';
 
 export interface ForwardedPort {
   containerPort: number;
+  /**
+   * Container-side host for a `"host:port"` entry (Compose service name or
+   * network alias). Absent means loopback inside the container.
+   */
+  containerHost?: string;
   localPort: number;
   label?: string;
   protocol: 'tcp';
@@ -38,10 +44,19 @@ export interface IPortForwarder {
     localPort?: number,
     label?: string,
     source?: "user" | "config" | "auto-detected",
+    containerHost?: string,
   ): Promise<ForwardedPort>;
   unforwardPort(containerPort: number): Promise<void>;
   getForwardedPorts(): ForwardedPort[];
   dispose(): void;
+}
+
+/**
+ * Active forwards are keyed by target, not just port: `["db:5432",
+ * "cache:5432"]` is two different targets on the same port.
+ */
+function targetKey(containerHost: string | undefined, port: number): string {
+  return `${containerHost ?? ""}:${port}`;
 }
 
 interface ActiveForward {
@@ -61,7 +76,7 @@ export class PortForwarder implements IPortForwarder {
   private containerId: string;
   private dockerPathOverride: string | undefined;
   private nodePath: string | undefined;
-  private readonly forwards = new Map<number, ActiveForward>();
+  private readonly forwards = new Map<string, ActiveForward>();
   private readonly emitter = new EventEmitter();
   private disposed = false;
 
@@ -78,7 +93,7 @@ export class PortForwarder implements IPortForwarder {
    * valid across re-attach.
    */
   async retarget(containerId: string, nodePath?: string): Promise<void> {
-    for (const containerPort of [...this.forwards.keys()]) {
+    for (const containerPort of this.forwardedPortNumbers()) {
       await this.unforwardPort(containerPort);
     }
     this.containerId = containerId;
@@ -99,19 +114,25 @@ export class PortForwarder implements IPortForwarder {
     localPort?: number,
     label?: string,
     source: 'user' | 'config' | 'auto-detected' = 'user',
+    containerHost?: string,
   ): Promise<ForwardedPort> {
     if (this.disposed) {
       throw new Error('PortForwarder has been disposed');
     }
 
-    if (this.forwards.has(containerPort)) {
-      throw new Error(`Port ${containerPort} is already forwarded`);
+    // A loopback alias is the same target as a bare port.
+    const host = normalizeContainerHost(containerHost);
+
+    const key = targetKey(host, containerPort);
+    if (this.forwards.has(key)) {
+      const target = host ? `${host}:${containerPort}` : `Port ${containerPort}`;
+      throw new Error(`${target} is already forwarded`);
     }
 
     const resolvedLocalPort = localPort ?? containerPort;
 
     const server = createServer((socket: Socket) => {
-      void this.handleConnection(containerPort, socket).catch((err: unknown) => {
+      void this.handleConnection(key, socket).catch((err: unknown) => {
         getLogger().error(
           `[ports] relay setup failed for ${containerPort}: ${err instanceof Error ? err.message : String(err)}`,
         );
@@ -123,6 +144,7 @@ export class PortForwarder implements IPortForwarder {
 
     const forwardedPort: ForwardedPort = {
       containerPort,
+      ...(host ? { containerHost: host } : {}),
       localPort: resolvedLocalPort,
       label,
       protocol: 'tcp',
@@ -135,33 +157,45 @@ export class PortForwarder implements IPortForwarder {
       connections: new Set(),
     };
 
-    this.forwards.set(containerPort, activeForward);
+    this.forwards.set(key, activeForward);
+    const target = host
+      ? `${host}:${containerPort}`
+      : `container ${containerPort}`;
     getLogger().info(
-      `[ports] listening 127.0.0.1:${resolvedLocalPort} -> container ${containerPort} (node: ${this.nodePath ?? "<PATH>"})`,
+      `[ports] listening 127.0.0.1:${resolvedLocalPort} -> ${target} (node: ${this.nodePath ?? "<PATH>"})`,
     );
     this.emitter.emit('didForwardPort', forwardedPort);
 
     return forwardedPort;
   }
 
-  /** Stop forwarding a container port. */
+  /**
+   * Stop forwarding a container port. Removes every target on that port
+   * (`["db:5432", "cache:5432"]` gives two forwards for port 5432).
+   */
   async unforwardPort(containerPort: number): Promise<void> {
-    const forward = this.forwards.get(containerPort);
-    if (!forward) {
+    const keys = [...this.forwards.entries()]
+      .filter(([, forward]) => forward.port.containerPort === containerPort)
+      .map(([key]) => key);
+    if (keys.length === 0) {
       return;
     }
 
-    this.forwards.delete(containerPort);
+    for (const key of keys) {
+      const forward = this.forwards.get(key);
+      if (!forward) continue;
+      this.forwards.delete(key);
 
-    // Kill all active relay processes and close sockets
-    for (const conn of forward.connections) {
-      conn.process.kill('SIGTERM');
-      conn.socket.destroy();
+      // Kill all active relay processes and close sockets
+      for (const conn of forward.connections) {
+        conn.process.kill('SIGTERM');
+        conn.socket.destroy();
+      }
+      forward.connections.clear();
+
+      // Close the local server
+      await this.closeServer(forward.server);
     }
-    forward.connections.clear();
-
-    // Close the local server
-    await this.closeServer(forward.server);
 
     this.emitter.emit('didUnforwardPort', containerPort);
   }
@@ -169,6 +203,15 @@ export class PortForwarder implements IPortForwarder {
   /** Get all currently forwarded ports. */
   getForwardedPorts(): ForwardedPort[] {
     return Array.from(this.forwards.values()).map((f) => f.port);
+  }
+
+  /** Distinct container port numbers across all active targets. */
+  private forwardedPortNumbers(): number[] {
+    return [
+      ...new Set(
+        Array.from(this.forwards.values()).map((f) => f.port.containerPort),
+      ),
+    ];
   }
 
   /** Register a listener for port forward events. */
@@ -192,7 +235,7 @@ export class PortForwarder implements IPortForwarder {
     // synchronously, and mutating a Map while iterating it with for..of can
     // skip entries, leaving some servers/relays un-closed. Attach a catch so
     // fire-and-forget cleanup can't raise an unhandled rejection.
-    for (const containerPort of [...this.forwards.keys()]) {
+    for (const containerPort of this.forwardedPortNumbers()) {
       void this.unforwardPort(containerPort).catch((err) => {
         getLogger().error(
           `[ports] error unforwarding port ${containerPort} during dispose: ${err instanceof Error ? err.message : String(err)}`,
@@ -206,17 +249,16 @@ export class PortForwarder implements IPortForwarder {
   /**
    * Handle an incoming connection on a forwarded port.
    * Spawns a Node.js relay inside the container via docker exec that connects
-   * to the target port and pipes stdin/stdout bidirectionally.
+   * to the target and pipes stdin/stdout bidirectionally.
    */
-  private async handleConnection(
-    containerPort: number,
-    socket: Socket,
-  ): Promise<void> {
-    const forward = this.forwards.get(containerPort);
+  private async handleConnection(key: string, socket: Socket): Promise<void> {
+    const forward = this.forwards.get(key);
     if (!forward) {
       socket.destroy();
       return;
     }
+    const containerPort = forward.port.containerPort;
+    const containerHost = forward.port.containerHost;
 
     // Use the bundled node (same one the server control channel uses) with the
     // inline relay script. relay.js is NOT under installPath; it lives at
@@ -229,7 +271,7 @@ export class PortForwarder implements IPortForwarder {
       this.containerId,
       nodeBin,
       '-e',
-      tcpRelayScript(containerPort),
+      tcpRelayScript(containerPort, containerHost),
     ], { stdio: ['pipe', 'pipe', 'pipe'] });
 
     const connEntry = { socket, process: child };

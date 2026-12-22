@@ -34,6 +34,11 @@ import {
   startExecServerBridge,
   type ExecServer as ExecServerLike,
 } from "./execServerBridge";
+import {
+  wrapExecServer,
+  isUnsupportedExecServerError,
+  EXEC_SERVER_UNSUPPORTED_MESSAGE,
+} from "./execServerErrors";
 
 import { checkContainerConfig } from "./configCheck";
 import {
@@ -46,6 +51,7 @@ import { cliFileUri } from "../devcontainer/cliUri";
 import { buildIdentityLabels } from "../workflows/postLaunch";
 import { getPlatformAdapter } from "../platform";
 import { PortForwarder } from "../ports/portForwarder.js";
+import { normalizeContainerHost } from "../ports/portTarget.js";
 import { PortViewProvider } from "../ports/portView.js";
 import { getLogger } from "../utils/logger";
 
@@ -58,9 +64,21 @@ export interface ResolvedAuthority {
   connectionToken?: string;
 }
 
-/** Stable identity payload encoded into a State 4 authority. */
-interface StableProxyPayload extends StableWorkspaceIdentity {
-  proxy: true;
+/**
+ * Payload encoded into a devcontainer-over-SSH authority.
+ *
+ * `v: 1` payloads carry the parent authority in `via` and are already stable.
+ * Legacy payloads (`proxy: true`) carry the SSH endpoint instead; the parent
+ * is rebuilt from it.
+ */
+interface StableProxyPayload {
+  v?: 1;
+  via?: string;
+  sshHost?: string;
+  sshUser?: string;
+  sshPort?: number;
+  hostWorkspacePath: string;
+  workspacePath: string;
 }
 
 /** Result of resolving an authority: success or error. */
@@ -197,14 +215,21 @@ export class RemoteAuthorityResolver {
 
     // Devcontainer-over-SSH: a `artizo-container+<hex>` or
     // `attached-container+<hex>` authority whose hex decodes to a JSON payload
-    // with `proxy: true`, chained to the parent SSH authority. The payload
-    // carries the workspace's stable identity only; the resolver reaches the
-    // SSH host's relay through the parent's ExecServer and returns
-    // `127.0.0.1:<local_port>` so VS Code connects through the bridge. No
-    // Docker lookup happens on the apex host.
+    // (`v: 1` with `via`, or legacy `proxy: true`), chained to the parent SSH
+    // authority. The payload carries the workspace's stable identity and the
+    // parent only; the resolver reaches the SSH host's relay through the
+    // parent's ExecServer and returns `127.0.0.1:<local_port>` so VS Code
+    // connects through the bridge. No Docker lookup happens on the apex host.
     const proxy = tryParseProxyPayload(id);
     if (proxy) {
-      return this.resolveViaProxy(proxy, context);
+      try {
+        return await this.resolveViaProxy(proxy, context);
+      } catch (err: unknown) {
+        if (isUnsupportedExecServerError(err)) {
+          return { type: "error", message: EXEC_SERVER_UNSUPPORTED_MESSAGE };
+        }
+        throw err;
+      }
     }
 
     if (scheme === SCHEME_DEV_CONTAINER) {
@@ -333,9 +358,9 @@ export class RemoteAuthorityResolver {
 
   /**
    * Devcontainer-over-SSH path. The authority carries only the workspace's
-   * stable identity (SSH endpoint, host workspace path, container workspace
-   * path). The relay's meta path is derived from that identity, so it is
-   * stable across reopens and container rebuilds.
+   * stable identity (host workspace path, container workspace path) plus the
+   * parent authority. The relay's meta path is derived from the identity, so
+   * it is stable across reopens and container rebuilds.
    *
    * The relay is reached through the parent's ExecServer: read its port from
    * the meta file, probe it with `tcpConnect`, heal it if it died, then bridge
@@ -347,25 +372,28 @@ export class RemoteAuthorityResolver {
     context?: ResolveContext,
   ): Promise<ResolveResult> {
     const identity: StableWorkspaceIdentity = {
-      sshHost: proxy.sshHost,
-      sshUser: proxy.sshUser,
-      sshPort: proxy.sshPort,
       hostWorkspacePath: proxy.hostWorkspacePath,
       workspacePath: proxy.workspacePath,
     };
     const metaFile = stableMetaPath(identity);
 
     // Chained authority: VS Code passes the parent's ExecServer in the
-    // resolve context. Old bare payloads have no context, so fall back to
+    // resolve context. Legacy bare payloads have no context, so fall back to
     // getRemoteExecServer once during the transition.
-    const execServer =
+    const parentAuthority = parentAuthorityOf(proxy);
+    const rawExecServer =
       context?.execServer ??
-      (await this.tryGetExecServer(encodeSshAuthority(identity)));
+      (parentAuthority
+        ? await this.tryGetExecServer(parentAuthority)
+        : undefined);
+    // Translate "unsupported" rejections from a partial exec server (e.g.
+    // Kiro's SageMaker-derived one) into a clear message at the point of use.
+    const execServer = rawExecServer ? wrapExecServer(rawExecServer) : undefined;
     if (!execServer) {
       return {
         type: "error",
         message:
-          "Artizo needs an ExecServer from the SSH resolver. Update zygos and reopen the folder over SSH.",
+          "Artizo needs an ExecServer from the SSH resolver. Install the Zygos Remote SSH extension instead.",
       };
     }
 
@@ -760,20 +788,25 @@ export class RemoteAuthorityResolver {
       // Object entries (e.g. { port, label }) are rejected here; labels
       // belong in portsAttributes.
       let port: number;
+      let containerHost: string | undefined;
       if (typeof entry === "number") {
         port = entry;
       } else if (typeof entry === "string") {
-        // "host:port" — extract the port suffix. The host part names the
-        // container interface to bind; Artizo's listener forwards to the
-        // container port regardless of host, so only the port is used.
-        const match = entry.match(/:(\d+)$/);
-        if (!match) {
+        // "host:port" names the container-side interface (Compose service
+        // name or network alias). Bare numbers and numeric strings use
+        // loopback, the pre-Compose behavior.
+        const match = entry.match(/^(.+):(\d+)$/);
+        if (match) {
+          containerHost = normalizeContainerHost(match[1]);
+          port = Number(match[2]);
+        } else if (/^\d+$/.test(entry)) {
+          port = Number(entry);
+        } else {
           log.warn(
             `Skipping forwardPorts entry without :port: ${JSON.stringify(entry)}`,
           );
           continue;
         }
-        port = Number(match[1]);
       } else {
         log.warn(
           `Skipping invalid forwardPorts entry (must be a number or "host:port" string): ${JSON.stringify(entry)}`,
@@ -784,16 +817,19 @@ export class RemoteAuthorityResolver {
         log.warn(`Skipping out-of-range forwardPorts port: ${port}`);
         continue;
       }
+      const target = containerHost
+        ? `${containerHost}:${port}`
+        : `${port}`;
       try {
-        await forwarder.forwardPort(port, port, undefined, "config");
+        await forwarder.forwardPort(port, port, undefined, "config", containerHost);
       } catch (err) {
         // EADDRINUSE on the host, or listen failure; surface it so the
         // user knows a configured port is not forwarded, but don't block
         // resolve.
         const message = err instanceof Error ? err.message : String(err);
-        log.error(`Failed to forward port ${port}: ${message}`);
+        log.error(`Failed to forward port ${target}: ${message}`);
         void vscode.window.showWarningMessage(
-          `Artizo: could not forward port ${port}: ${message}`,
+          `Artizo: could not forward port ${target}: ${message}`,
         );
       }
     }
@@ -929,14 +965,14 @@ export class RemoteAuthorityResolver {
    *
    * VS Code keys workspace trust on the canonical URI, not the resolve-time
    * authority (workspaceTrust.ts: getCanonicalUri -> setUrisTrust ->
-   * doGetUriTrustInfo). State 4 authorities carry volatile fields
-   * (relayPort, connectionToken, containerId) that change across relay
-   * restarts and container rebuilds, so trust would prompt every reopen.
-   * Strip them here; keep only identity fields. Resolve-time authority
-   * stays volatile.
+   * doGetUriTrustInfo). Devcontainer-over-SSH authorities used to carry
+   * volatile fields (relayPort, connectionToken, containerId) that changed
+   * across relay restarts and container rebuilds, so trust would prompt every
+   * reopen. Legacy payloads still get them stripped here; v1 payloads are
+   * already stable and pass through unchanged.
    *
-   * Non-State-4 authorities (direct apex->devcontainer) are already stable;
-   * pass through unchanged.
+   * Direct apex->devcontainer authorities are already stable; pass through
+   * unchanged.
    */
   getCanonicalURI(uri: vscode.Uri): vscode.Uri {
     let decoded;
@@ -947,6 +983,9 @@ export class RemoteAuthorityResolver {
     }
     const proxy = tryParseProxyPayload(decoded.id);
     if (!proxy) {
+      return uri;
+    }
+    if (proxy.via) {
       return uri;
     }
     const stablePayload = {
@@ -970,16 +1009,16 @@ export class RemoteAuthorityResolver {
 // execFilePromise is now imported from ../utils/dockerUtils.js
 
 /**
- * Parse the State 4 proxy payload from an authority id.
+ * Parse the devcontainer-over-SSH payload from an authority id.
  *
- * The id is the hex-decoded JSON object produced by the workspace-side
- * extension (running on the SSH host) when it builds the authority for the
- * new container window. It carries only the workspace's stable identity; the
- * relay's socket path is derived from it (see `stableSocketPath`).
+ * Two shapes are accepted:
+ * - `{v: 1, hostWorkspacePath, workspacePath, via}`: current. `via` is the
+ *   parent remote authority, carried verbatim so any remote-ssh scheme works.
+ * - `{proxy: true, sshHost, sshUser, sshPort, hostWorkspacePath, workspacePath}`:
+ *   legacy. The parent is rebuilt as `ssh-remote+<hex>`.
  *
- * Returns undefined if the id isn't a JSON object with `proxy: true` and the
- * required fields, so the resolver falls through to the local Docker path for
- * States 1-3.
+ * Returns undefined if the id isn't one of these, so the resolver falls
+ * through to the local Docker path.
  */
 function tryParseProxyPayload(id: string): StableProxyPayload | undefined {
   if (!id.startsWith("{")) return undefined;
@@ -989,26 +1028,52 @@ function tryParseProxyPayload(id: string): StableProxyPayload | undefined {
   } catch {
     return undefined;
   }
-  if (parsed.proxy !== true) return undefined;
-  if (typeof parsed.sshHost !== "string") return undefined;
-  if (typeof parsed.sshUser !== "string") return undefined;
+  const isV1 = parsed.v === 1;
+  if (!isV1 && parsed.proxy !== true) return undefined;
   if (typeof parsed.workspacePath !== "string") return undefined;
-  const sshPort =
-    typeof parsed.sshPort === "number" && parsed.sshPort > 0
-      ? parsed.sshPort
-      : 22;
   const hostWorkspacePath =
     typeof parsed.hostWorkspacePath === "string"
       ? parsed.hostWorkspacePath
       : "";
+
+  if (isV1) {
+    if (typeof parsed.via !== "string" || !parsed.via) return undefined;
+    return {
+      v: 1,
+      via: parsed.via,
+      hostWorkspacePath,
+      workspacePath: parsed.workspacePath,
+    };
+  }
+
+  if (typeof parsed.sshHost !== "string") return undefined;
+  if (typeof parsed.sshUser !== "string") return undefined;
+  const sshPort =
+    typeof parsed.sshPort === "number" && parsed.sshPort > 0
+      ? parsed.sshPort
+      : 22;
   return {
-    proxy: true,
     sshHost: parsed.sshHost,
     sshUser: parsed.sshUser,
     sshPort,
     hostWorkspacePath,
     workspacePath: parsed.workspacePath,
   };
+}
+
+/**
+ * Parent remote authority for a payload: carried in `via`, or rebuilt from the
+ * legacy SSH endpoint fields.
+ */
+function parentAuthorityOf(proxy: StableProxyPayload): string | undefined {
+  if (proxy.via) return proxy.via;
+  if (!proxy.sshHost) return undefined;
+  const json = JSON.stringify({
+    hostName: proxy.sshHost,
+    user: proxy.sshUser,
+    port: proxy.sshPort,
+  });
+  return `ssh-remote+${Buffer.from(json, "utf-8").toString("hex")}`;
 }
 
 /**
@@ -1029,7 +1094,7 @@ async function readContainerToken(
   }
   const tokenFile = `${path.posix.dirname(nodePath)}/connection-token`;
   try {
-    const spawned = await execServer.spawn("docker", [
+    const spawned = await execServer.spawn(getDockerPath(), [
       "exec",
       containerId,
       "cat",
@@ -1050,15 +1115,6 @@ async function readContainerToken(
   }
 }
 
-/** Inverse of `decodeSshAuthority`: build the SSH resolver authority. */
-function encodeSshAuthority(identity: StableWorkspaceIdentity): string {
-  const json = JSON.stringify({
-    hostName: identity.sshHost,
-    user: identity.sshUser,
-    port: identity.sshPort,
-  });
-  return `ssh-remote+${Buffer.from(json, "utf-8").toString("hex")}`;
-}
 
 /**
  * Register the remote authority resolver with the VS Code API.

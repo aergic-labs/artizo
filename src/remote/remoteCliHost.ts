@@ -35,6 +35,7 @@ export interface RemoteCliHost {
   homedir(): Promise<string>;
   tmpdir(): Promise<string>;
   isFile(p: string): Promise<boolean>;
+  stat(p: string): Promise<{ isFile: boolean; mtimeMs: number }>;
   isFolder(p: string): Promise<boolean>;
   readFile(p: string): Promise<Buffer>;
   writeFile(p: string, content: Buffer): Promise<void>;
@@ -104,16 +105,20 @@ function callerTrace(): string {
 export function getOrCreateRemoteCliHost(
   execServer: ExecServer,
   cwd: string,
+  extraEnv?: NodeJS.ProcessEnv,
 ): Promise<RemoteCliHost> {
   let byCwd = cache.get(execServer);
   if (!byCwd) {
     byCwd = new Map();
     cache.set(execServer, byCwd);
   }
-  let pending = byCwd.get(cwd);
+  // Env overrides change behavior (e.g. DOCKER_BUILDKIT), so they key the
+  // cache as well. Same cwd with different overrides must not share a host.
+  const key = extraEnv ? `${cwd}\u0000${JSON.stringify(extraEnv)}` : cwd;
+  let pending = byCwd.get(key);
   if (!pending) {
-    pending = createRemoteCliHost(execServer, cwd);
-    byCwd.set(cwd, pending);
+    pending = createRemoteCliHost(execServer, cwd, extraEnv);
+    byCwd.set(key, pending);
   }
   return pending;
 }
@@ -121,6 +126,7 @@ export function getOrCreateRemoteCliHost(
 export async function createRemoteCliHost(
   execServer: ExecServer,
   cwd: string,
+  extraEnv?: NodeJS.ProcessEnv,
 ): Promise<RemoteCliHost> {
   const remoteFs = execServer.fs;
   // ExecServer methods are class methods on the other side; calling a
@@ -131,7 +137,10 @@ export async function createRemoteCliHost(
   }
 
   const envInfo = await execServer.env?.();
-  const env = (envInfo?.env ?? {}) as NodeJS.ProcessEnv;
+  const env = {
+    ...((envInfo?.env ?? {}) as NodeJS.ProcessEnv),
+    ...(extraEnv ?? {}),
+  };
   const platform = (envInfo?.osPlatform ?? "linux") as NodeJS.Platform;
   const hostId = ++hostSeq;
   const esTag = execServerTag(execServer);
@@ -179,11 +188,32 @@ export async function createRemoteCliHost(
     homedir: async () => env.HOME ?? "/root",
     tmpdir: async () => "/tmp",
     isFile: async (p) => {
-      const res = (await remoteFs.stat(p)).type === 1;
+      let res = false;
+      try {
+        res = (await remoteFs.stat(p)).type === 1;
+      } catch (err: unknown) {
+        if (!isMissingError(err)) throw err;
+      }
       getLogger().info(`[cliHost] #${hostId} isFile ${p} -> ${res}`);
       return res;
     },
-    isFolder: async (p) => (await remoteFs.stat(p)).type === 2,
+    stat: async (p) => {
+      try {
+        const st = await remoteFs.stat(p);
+        return { isFile: st.type === 1, mtimeMs: (st.mtime ?? 0) * 1000 };
+      } catch (err: unknown) {
+        if (isMissingError(err)) throw fileNotFound(p);
+        throw err;
+      }
+    },
+    isFolder: async (p) => {
+      try {
+        return (await remoteFs.stat(p)).type === 2;
+      } catch (err: unknown) {
+        if (!isMissingError(err)) throw err;
+        return false;
+      }
+    },
     readFile: async (p) => {
       const started = Date.now();
       try {
@@ -196,6 +226,10 @@ export async function createRemoteCliHost(
         getLogger().warn(
           `[cliHost] #${hostId} readFile ${p} failed after ${Date.now() - started}ms: ${err instanceof Error ? err.message : String(err)} :: ${callerTrace()}`,
         );
+        // The vendored CLI branches on `err.code === 'ENOENT'` (compose .env,
+        // lockfile). The exec server reports missing files as status 2 or a
+        // "not found" message, so translate rather than leaking that shape.
+        if (isMissingError(err)) throw fileNotFound(p);
         throw err;
       }
     },
@@ -301,6 +335,22 @@ async function writeAll(
   stream.write(new Uint8Array(content));
   stream.end();
   await done;
+}
+
+/** True for the exec server's "file not found" shapes. */
+function isMissingError(err: unknown): boolean {
+  // zygos's transport reports a missing file as status 2 (ST.MISSING).
+  if ((err as { status?: unknown } | undefined)?.status === 2) return true;
+  const message = err instanceof Error ? err.message : String(err);
+  return /not found|no such file|ENOENT|failed:\s*2$/i.test(message);
+}
+
+/** Node-style ENOENT, for callers that branch on `err.code`. */
+function fileNotFound(p: string): NodeJS.ErrnoException {
+  const err = new Error(`ENOENT: no such file or directory, open '${p}'`) as NodeJS.ErrnoException;
+  err.code = "ENOENT";
+  err.path = p;
+  return err;
 }
 
 async function runCapture(

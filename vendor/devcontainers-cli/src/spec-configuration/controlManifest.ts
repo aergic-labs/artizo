@@ -2,13 +2,12 @@
  *  Copyright (c) Microsoft Corporation. All rights reserved.
  *--------------------------------------------------------------------------------------------*/
 
-import { promises as fs } from 'fs';
-import * as path from 'path';
 import * as jsonc from 'jsonc-parser';
 
 import { request } from '../spec-utils/httpRequest';
 import * as crypto from 'crypto';
 import { Log, LogLevel } from '../spec-utils/log';
+import { FileOps, hostIo } from '../spec-utils/fileOps';
 
 export interface DisallowedFeature {
 	featureIdPrefix: string;
@@ -39,14 +38,15 @@ const emptyControlManifest: DevContainerControlManifest = {
 const cacheTimeoutMillis = 5 * 60 * 1000; // 5 minutes
 
 export async function getControlManifest(cacheFolder: string, output: Log): Promise<DevContainerControlManifest> {
-	const controlManifestPath = path.join(cacheFolder, controlManifestFilename);
-	const cacheStat = await fs.stat(controlManifestPath)
+	const io = hostIo();
+	const controlManifestPath = io.path.join(cacheFolder, controlManifestFilename);
+	const cacheStat = await io.stat(controlManifestPath)
 		.catch(err => {
 			if (err?.code !== 'ENOENT') {
 				throw err;
 			}
 		});
-	const cacheBuffer = cacheStat?.isFile() ? await fs.readFile(controlManifestPath)
+	const cacheBuffer = cacheStat?.isFile ? await io.readFile(controlManifestPath)
 		.catch(err => {
 			if (err?.code !== 'ENOENT') {
 				throw err;
@@ -56,10 +56,10 @@ export async function getControlManifest(cacheFolder: string, output: Log): Prom
 	if (cacheStat && cachedManifest && cacheStat.mtimeMs + cacheTimeoutMillis > Date.now()) {
 		return cachedManifest;
 	}
-	return updateControlManifest(controlManifestPath, cachedManifest, output);
+	return updateControlManifest(io, controlManifestPath, cachedManifest, output);
 }
 
-async function updateControlManifest(controlManifestPath: string, oldManifest: DevContainerControlManifest | undefined, output: Log): Promise<DevContainerControlManifest> {
+async function updateControlManifest(io: FileOps, controlManifestPath: string, oldManifest: DevContainerControlManifest | undefined, output: Log): Promise<DevContainerControlManifest> {
 	let manifestBuffer: Buffer;
 	try {
 		manifestBuffer = await fetchControlManifest(output);
@@ -67,17 +67,18 @@ async function updateControlManifest(controlManifestPath: string, oldManifest: D
 		output.write(`Failed to fetch control manifest: ${error.message}`, LogLevel.Error);
 		if (oldManifest) {
 			// Keep old manifest to not lose existing information and update timestamp to avoid flooding the server.
-			const now = new Date();
-			await fs.utimes(controlManifestPath, now, now);
+			if (io.utimes) {
+				await io.utimes(controlManifestPath, new Date());
+			}
 			return oldManifest;
 		}
 		manifestBuffer = Buffer.from(JSON.stringify(emptyControlManifest, undefined, 2));
 	}
 
 	const controlManifestTmpPath = `${controlManifestPath}-${crypto.randomUUID()}`;
-	await fs.mkdir(path.dirname(controlManifestPath), { recursive: true });
-	await fs.writeFile(controlManifestTmpPath, manifestBuffer);
-	await fs.rename(controlManifestTmpPath, controlManifestPath);
+	await io.mkdirp(io.path.dirname(controlManifestPath));
+	await io.writeFile(controlManifestTmpPath, manifestBuffer);
+	await io.rename(controlManifestTmpPath, controlManifestPath);
 	return sanitizeControlManifest(jsonc.parse(manifestBuffer.toString()));
 }
 

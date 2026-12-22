@@ -29,7 +29,8 @@ import { registerCoreCommands, type CommandContext } from "./host/commands";
 import { initVscodiumFeed } from "./remote/vscodiumFeed";
 import { initVscodiumBundledVersion } from "./platform/vscodiumBundledVersion";
 import { configureDownloadCache, maybePruneCache } from "./remote/download";
-import { setActiveExecServer } from "./remote/execServerCache";
+import { setActiveExecServer, setExecServerUnavailable, getActiveExecServer } from "./remote/execServerCache";
+import { wrapExecServer } from "./remote/execServerErrors";
 import { setAgentExtensionPath } from "./remote/agentClient";
 import { retireLegacySideload } from "./remote/legacySideload";
 import type { ExecServer } from "./remote/execServerBridge";
@@ -38,16 +39,19 @@ import { FORK_TEMPLATES } from "./platform/forkTemplates";
 
 import type { LogOutputTerminal } from "./workflows/logOutputTerminal";
 import {
+  getTier,
   initTier,
   isDevContainerTier,
   isInDevContainerWindow,
   isAttachedContainerWindow,
+  isSshClassAuthority,
   ExecutionTier,
   canDriveDocker,
   type DetectedTier,
 } from "./host/state";
 import {
   configureRuntimeKind,
+  getDockerPath,
   resolveRuntime,
 } from "./docker/execPolicy";
 
@@ -184,6 +188,15 @@ export async function activate(
   // Cache the remote ExecServer so apex-side Docker ops run on the SSH host.
   await cacheExecServer(detected);
 
+  // `env.remoteAuthority` is empty until a workspace folder is open in a
+  // window with no remote extension host. Retry once the folder arrives so
+  // the ExecServer still gets cached.
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      if (!getActiveExecServer()) void cacheExecServer(getTier());
+    }),
+  );
+
   // 1. Set context key for package.json when clauses (host vs managed).
   // Deferred to activateInternal after reading productInfo.
 
@@ -229,7 +242,7 @@ function dockerHostPlatform(detected: DetectedTier): NodeJS.Platform {
  * on the SSH host. For a chained container window, resolve the parent SSH
  * authority. No-op for local windows.
  */
-async function cacheExecServer(detected: DetectedTier): Promise<void> {
+export async function cacheExecServer(detected: DetectedTier): Promise<void> {
   const isSshTier =
     detected.tier === ExecutionTier.RemoteSSH ||
     detected.tier === ExecutionTier.RemoteSSHDevContainer;
@@ -239,7 +252,18 @@ async function cacheExecServer(detected: DetectedTier): Promise<void> {
   if (!authority) return;
   const at = authority.indexOf("@");
   if (at !== -1) authority = authority.substring(at + 1);
-  if (!authority.startsWith("ssh-remote")) return;
+  // The tier already says this is an SSH-class window. Accept any parent
+  // scheme the resolver can resolve (`ssh-remote`, `zygos-remote`, fork
+  // variants), and reject a bare devcontainer authority (legacy payload
+  // with no `@` parent).
+  if (!isSshClassAuthority(authority)) return;
+
+  const scheme = authority.substring(0, authority.indexOf("+"));
+  const unavailable = (detail: string): void => {
+    const reason = `Artizo cannot reach Docker on the SSH host: the '${scheme}' SSH extension ${detail}. Install the Zygos Remote SSH extension instead.`;
+    setExecServerUnavailable(reason);
+    getLogger().warn(`[execServer] ${reason}`);
+  };
 
   const get = (
     vscode.workspace as unknown as {
@@ -247,19 +271,21 @@ async function cacheExecServer(detected: DetectedTier): Promise<void> {
     }
   ).getRemoteExecServer;
   if (typeof get !== "function") {
-    getLogger().info("[execServer] getRemoteExecServer unavailable");
+    unavailable("does not expose remote exec servers");
     return;
   }
   try {
     const execServer = await get.call(vscode.workspace, authority);
-    setActiveExecServer(execServer);
-    getLogger().info(
-      `[execServer] cached for ${authority}: ${execServer ? "yes" : "no"}`,
-    );
+    setActiveExecServer(execServer ? wrapExecServer(execServer) : undefined);
+    if (execServer) {
+      setExecServerUnavailable(undefined);
+      getLogger().info(`[execServer] cached for ${authority}: yes`);
+    } else {
+      unavailable("does not support remote execution");
+    }
   } catch (err: unknown) {
-    getLogger().warn(
-      `[execServer] getRemoteExecServer failed: ${err instanceof Error ? err.message : String(err)}`,
-    );
+    const msg = err instanceof Error ? err.message : String(err);
+    unavailable(`failed to provide a remote exec server (${msg})`);
   }
 }
 
@@ -279,7 +305,7 @@ async function activateInternal(
   });
   configureRuntimeKind(runtime.kind);
   getLogger().info(
-    `[activate] runtime=${runtime.kind} path=${runtime.path}`,
+    `[activate] runtime=${runtime.kind} path=${getDockerPath()}`,
   );
   // Opted in but wslc didn't win on Windows: wslc not installed / not on PATH.
   if (
@@ -319,7 +345,7 @@ async function activateInternal(
         });
         configureRuntimeKind(r.kind);
         getLogger().info(
-          `[config] runtime=${r.kind} path=${r.path}`,
+          `[config] runtime=${r.kind} path=${getDockerPath()}`,
         );
       })();
     }),

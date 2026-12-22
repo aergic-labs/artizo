@@ -50,6 +50,22 @@ body {
     color: var(--vscode-sideBarTitle-foreground);
 }
 
+/* ─── Docker host ─── */
+#host-info {
+    flex-shrink: 0;
+    padding: 4px 12px;
+    font-size: 11px;
+    color: var(--vscode-descriptionForeground);
+    border-bottom: 1px solid var(--vscode-sideBarSectionHeader-border);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+#host-info:empty {
+    display: none;
+}
+
 /* ─── Status bar ─── */
 #status-bar {
     flex-shrink: 0;

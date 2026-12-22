@@ -68,12 +68,10 @@ import { launch, withDefaults } from "../../src/devcontainer/api";
 import { rebuildContainer } from "../../src/workflows/rebuildContainer";
 import { initTier } from "../../src/host/state";
 
-const { mockDecodeSshAuthority, mockStartRelayDaemon } = vi.hoisted(() => ({
-  mockDecodeSshAuthority: vi.fn(),
+const { mockStartRelayDaemon } = vi.hoisted(() => ({
   mockStartRelayDaemon: vi.fn(),
 }));
 vi.mock("../../src/remote/containerProxy", () => ({
-  decodeSshAuthority: mockDecodeSshAuthority,
   startRelayDaemon: mockStartRelayDaemon,
   stableMetaPath: vi.fn(),
   readRelayMeta: vi.fn(),
@@ -270,11 +268,6 @@ describe("rebuildContainer", () => {
     (vscode.env as any).remoteName = "ssh-remote";
     (vscode.env as any).remoteAuthority = "ssh-remote+abc";
     initTier(vscode.ExtensionKind.UI);
-    mockDecodeSshAuthority.mockReturnValue({
-      sshHost: "h",
-      sshUser: "u",
-      sshPort: 22,
-    });
     mockStartRelayDaemon.mockResolvedValue({ port: 4444 });
     (vscode.workspace as any).getRemoteExecServer = vi.fn().mockResolvedValue({
       env: async () => ({ env: { HOME: "/home/u" }, osPlatform: "linux" }),

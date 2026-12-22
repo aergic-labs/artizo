@@ -7,11 +7,16 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import {
   setActiveExecServer,
   getActiveExecServer,
+  setExecServerUnavailable,
+  getExecServerUnavailable,
 } from "../../src/remote/execServerCache";
 import type { ExecServer } from "../../src/remote/execServerBridge";
 
 describe("execServerCache", () => {
-  beforeEach(() => setActiveExecServer(undefined));
+  beforeEach(() => {
+    setActiveExecServer(undefined);
+    setExecServerUnavailable(undefined);
+  });
 
   it("returns undefined by default", () => {
     expect(getActiveExecServer()).toBeUndefined();
@@ -27,5 +32,12 @@ describe("execServerCache", () => {
     setActiveExecServer({ tcpConnect: vi.fn() } as unknown as ExecServer);
     setActiveExecServer(undefined);
     expect(getActiveExecServer()).toBeUndefined();
+  });
+
+  it("records and clears the unavailable reason", () => {
+    setExecServerUnavailable("no exec server");
+    expect(getExecServerUnavailable()).toBe("no exec server");
+    setExecServerUnavailable(undefined);
+    expect(getExecServerUnavailable()).toBeUndefined();
   });
 });

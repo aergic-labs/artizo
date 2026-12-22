@@ -32,6 +32,7 @@ import {
   optionPaths,
 } from "./configToggles";
 import { isAiAvailable } from "./aiAvailability";
+import { normalizeContainerHost } from "../ports/portTarget";
 import { normalizeFsPath } from "../utils/uriUtils";
 import { isInDevContainerWindow } from "../host/state";
 import type { Host } from "../host/host";
@@ -462,22 +463,60 @@ export class ConfigEditService {
     this.loadConfig();
   }
 
-  async addPort(port: number, label: string): Promise<void> {
+  async addPort(port: number, label: string, host?: string): Promise<void> {
     const ports =
       (await this.getConfigValue<unknown[]>("forwardPorts".split("."))) || [];
-    await this.patchConfig(
-      ["forwardPorts"],
-      [...ports, label ? { port, label } : port],
-    );
+    // Spec: forwardPorts holds numbers and "host:port" strings. A label
+    // there is invalid and rejected at launch, so it goes in portsAttributes.
+    // A loopback alias is written as the bare port it is equivalent to.
+    const normalizedHost = normalizeContainerHost(host);
+    const entry = normalizedHost ? `${normalizedHost}:${port}` : port;
+    await this.patchConfig(["forwardPorts"], [...ports, entry]);
+    if (!label) return;
+    const attributes =
+      (await this.getConfigValue<Record<string, unknown>>([
+        "portsAttributes",
+      ])) || {};
+    const existing = attributes[String(port)];
+    const attr =
+      existing && typeof existing === "object"
+        ? (existing as Record<string, unknown>)
+        : {};
+    await this.patchConfig(["portsAttributes"], {
+      ...attributes,
+      [String(port)]: { ...attr, label },
+    });
   }
 
   async removePort(index: number): Promise<void> {
     const ports =
       (await this.getConfigValue<unknown[]>("forwardPorts".split("."))) || [];
+    const removed = ports[index];
     await this.patchConfig(
       ["forwardPorts"],
       ports.filter((_, i) => i !== index),
     );
+
+    // Drop the label we wrote for this port in portsAttributes. Other
+    // attributes on the same port (protocol, onAutoForward) are the user's
+    // and stay; the whole entry goes only when the label was all it had.
+    const port = portOfEntry(removed);
+    if (port === undefined) return;
+    const attributes =
+      (await this.getConfigValue<Record<string, unknown>>(["portsAttributes"])) ||
+      {};
+    const entry = attributes[String(port)];
+    if (!entry || typeof entry !== "object") return;
+    const attr = { ...(entry as Record<string, unknown>) };
+    if (!("label" in attr)) return;
+    delete attr.label;
+    const next = { ...attributes };
+    if (Object.keys(attr).length === 0) {
+      delete next[String(port)];
+    } else {
+      next[String(port)] = attr;
+    }
+    await this.patchConfig(["portsAttributes"], next);
   }
 
   async addExtension(extensionId: string): Promise<void> {
@@ -675,4 +714,18 @@ export class ConfigEditService {
   private friendlyError(code: number): string {
     return printParseErrorCode(code);
   }
+}
+
+/**
+ * Port from a forwardPorts entry: a number, a numeric string, or `"host:port"`.
+ * Mirrors what addPort writes and what the sidebar list parses.
+ */
+function portOfEntry(entry: unknown): number | undefined {
+  if (typeof entry === "number") {
+    return Number.isInteger(entry) && entry > 0 ? entry : undefined;
+  }
+  if (typeof entry !== "string") return undefined;
+  const match = entry.match(/^(.+):(\d+)$/);
+  const port = Number(match ? match[2] : entry);
+  return Number.isInteger(port) && port > 0 ? port : undefined;
 }

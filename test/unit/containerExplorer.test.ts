@@ -46,6 +46,7 @@ vi.mock("vscode", () => {
       createTreeView: vi.fn().mockReturnValue({ dispose: vi.fn() }),
     },
     env: { remoteName: undefined, remoteAuthority: undefined },
+    workspace: { workspaceFolders: [] },
     ExtensionKind: { UI: 1, Workspace: 2 },
     commands: {
       registerCommand: vi.fn().mockReturnValue({ dispose: vi.fn() }),

@@ -6,37 +6,123 @@
 /**
  * Retire a legacy sideloaded artizo from the SSH host, from the UI side.
  *
- * Runs on the apex, which is the only side that is reliably active once this
- * build (UI-only) is installed: the sideloaded copy is then never started.
- * Reaches the host through `workspace.fs`, so no ExecServer and no process.
+ * Runs on the apex, which is the only side reliably active once this build
+ * (UI-only) is installed. Reaches the host through `workspace.fs`, so no
+ * ExecServer and no process.
+ *
+ * The remote extensions dir is found from the REH server process itself:
+ * `workspace.fs` reads are served by that process, so `/proc/self/environ`
+ * yields its `HOME`, and `<HOME>/<serverDataFolderName>/extensions` is the
+ * dir. `serverDataFolderName` comes from the running fork's local
+ * `product.json`. Falls back to `/root` and `/home/*` if `/proc` is
+ * unreadable.
  *
  * Guarded by `.artizo-sideloaded` in the copy's own folder, so a deliberate
  * install on the host is never touched.
- *
- * The extensions directory comes from `globalState`, cached there by the
- * sideload that installed the copy.
  *
  * See artizo-sideload-sunset-plan.md.
  */
 
 import * as vscode from "vscode";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { parse, parseTree, type Node } from "jsonc-parser";
 import { getLogger } from "../utils/logger";
 
-const CACHE_PREFIX = "artizo.legacySideload.extDir.";
 const SIDELOAD_MARKER = ".artizo-sideloaded";
 const RETIRED_DIR_NAME = "disabled-extensions";
 
-/** Authority for this window, with a chained authority's parent extracted. */
-function sshAuthority(): string | undefined {
-  const fromEnv = (vscode.env as { remoteAuthority?: unknown }).remoteAuthority;
-  const raw =
-    typeof fromEnv === "string"
-      ? fromEnv
-      : vscode.workspace.workspaceFolders?.[0]?.uri.authority;
+/**
+ * Authority for this window. Chained container authorities (`...@...`) are
+ * skipped: the SSH window is the one that should retire the host copy.
+ */
+function remoteAuthority(): string | undefined {
+  let raw: string | undefined;
+  try {
+    const fromEnv = (vscode.env as { remoteAuthority?: unknown }).remoteAuthority;
+    if (typeof fromEnv === "string") raw = fromEnv;
+  } catch {
+    // remoteAuthority is gated behind the resolvers proposal; fall through.
+  }
+  raw ??= vscode.workspace.workspaceFolders?.[0]?.uri.authority;
   if (!raw) return undefined;
-  const parent = raw.split("@").pop() ?? "";
-  return parent.startsWith("ssh-remote") ? parent : undefined;
+  if (raw.includes("@")) return undefined;
+  return raw;
+}
+
+function remoteUri(authority: string, remotePath: string): vscode.Uri {
+  return vscode.Uri.parse(`vscode-remote://${authority}${remotePath}`);
+}
+
+async function readRemote(
+  authority: string,
+  remotePath: string,
+): Promise<Uint8Array | undefined> {
+  try {
+    return await vscode.workspace.fs.readFile(remoteUri(authority, remotePath));
+  } catch {
+    return undefined;
+  }
+}
+
+/** The running fork's server data folder name, from the local product.json. */
+function serverDataFolderName(): string | undefined {
+  try {
+    const raw = fs.readFileSync(
+      path.join(vscode.env.appRoot, "product.json"),
+      "utf-8",
+    );
+    const parsed = JSON.parse(raw) as { serverDataFolderName?: unknown };
+    return typeof parsed.serverDataFolderName === "string"
+      ? parsed.serverDataFolderName
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Extensions dir derived from the REH server's own environment. The file
+ * service that answers `workspace.fs` runs in that process, so
+ * `/proc/self/environ` is its environment.
+ */
+async function extensionsDirFromProc(
+  authority: string,
+): Promise<string | undefined> {
+  const bytes = await readRemote(authority, "/proc/self/environ");
+  if (!bytes) return undefined;
+  const env: Record<string, string> = {};
+  for (const pair of new TextDecoder("utf-8").decode(bytes).split("\0")) {
+    if (!pair) continue;
+    const eq = pair.indexOf("=");
+    if (eq > 0) env[pair.slice(0, eq)] = pair.slice(eq + 1);
+  }
+  const folder = serverDataFolderName();
+  const home = env["HOME"]?.replace(/\/+$/, "");
+  if (!home || !folder) return undefined;
+  return `${home}/${folder}/extensions`;
+}
+
+/** Extensions dir candidates: /proc first, then /root and /home. */
+async function extensionsDirCandidates(authority: string): Promise<string[]> {
+  const fromProc = await extensionsDirFromProc(authority);
+  if (fromProc) return [fromProc];
+
+  const folder = serverDataFolderName();
+  if (!folder) return [];
+
+  const homes = new Set<string>(["/root"]);
+  try {
+    const entries = await vscode.workspace.fs.readDirectory(
+      remoteUri(authority, "/home"),
+    );
+    for (const [name, type] of entries) {
+      if (type === vscode.FileType.Directory) homes.add(`/home/${name}`);
+    }
+  } catch {
+    // No /home; /root only.
+  }
+  return [...homes].map((home) => `${home}/${folder}/extensions`);
 }
 
 async function exists(uri: vscode.Uri): Promise<boolean> {
@@ -48,17 +134,23 @@ async function exists(uri: vscode.Uri): Promise<boolean> {
   }
 }
 
-/** Retire every cached sideloaded copy for this window's authority. */
+/** Retire every sideloaded copy found for this window's authority. */
 export async function retireLegacySideload(
   context: vscode.ExtensionContext,
 ): Promise<void> {
-  const authority = sshAuthority();
+  const authority = remoteAuthority();
   if (!authority) return;
-  const cached = context.globalState.get<string>(CACHE_PREFIX + authority);
-  if (!cached) return;
-
   const log = getLogger();
-  const extDir = vscode.Uri.parse(cached);
+  for (const dir of await extensionsDirCandidates(authority)) {
+    await retireInDir(remoteUri(authority, dir), context.extension.id, log);
+  }
+}
+
+async function retireInDir(
+  extDir: vscode.Uri,
+  extId: string,
+  log: ReturnType<typeof getLogger>,
+): Promise<void> {
   let entries: [string, vscode.FileType][];
   try {
     entries = await vscode.workspace.fs.readDirectory(extDir);
@@ -66,7 +158,7 @@ export async function retireLegacySideload(
     return;
   }
 
-  const prefix = `${context.extension.id.toLowerCase()}-`;
+  const prefix = `${extId.toLowerCase()}-`;
   for (const [name, type] of entries) {
     if (type !== vscode.FileType.Directory) continue;
     if (!name.toLowerCase().startsWith(prefix)) continue;
@@ -75,8 +167,8 @@ export async function retireLegacySideload(
       const folder = vscode.Uri.joinPath(extDir, name);
       if (!(await exists(vscode.Uri.joinPath(folder, SIDELOAD_MARKER)))) continue;
 
-      log.info(`[legacy-sideload] retiring ${name} on ${authority}`);
-      await dropIndexEntries(extDir, name, context.extension.id, log);
+      log.info(`[legacy-sideload] retiring ${name} in ${extDir.path}`);
+      await dropIndexEntries(extDir, name, extId, log);
       await moveAside(extDir, folder, name, log);
     } catch (err) {
       log.warn(

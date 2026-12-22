@@ -25,7 +25,6 @@ import { getLogger } from "../utils/logger";
 import { ExecutionTier } from "../host/state";
 import {
   startRelayDaemon,
-  decodeSshAuthority,
   type StableWorkspaceIdentity,
 } from "./containerProxy";
 import type { ExecServer } from "./execServerBridge";
@@ -102,7 +101,8 @@ export async function startRelayForContainer(params: {
  *
  * - **Remote SSH** (`tier === RemoteSSH && owner === "ui"`): start the relay
  *   on the SSH host, then encode the stable identity fields into a chained
- *   `<scheme>+<hex>@ssh-remote+<hex>` authority.
+ *   `<scheme>+<hex>@<parentAuthority>` authority. The parent is carried
+ *   verbatim, so any remote-ssh that provides an ExecServer works.
  * - **Local**: emit a plain bare `<scheme>+<hex(id)>` authority; the resolver
  *   does Docker lookup locally.
  *
@@ -110,7 +110,7 @@ export async function startRelayForContainer(params: {
  * @param params.id          - Local id (workspace folder or container ID)
  * @param params.tier        - Detected execution tier
  * @param params.owner       - "workspace" | "ui" | "none"
- * @param params.remoteAuthority - The SSH authority (ssh-remote+<hex>)
+ * @param params.remoteAuthority - The SSH window's authority, carried verbatim
  * @param params.containerId - Docker container ID
  * @param params.containerPort - Server port inside the container
  * @param params.installPath - Server install path inside the container
@@ -160,18 +160,15 @@ export async function buildContainerAuthority(params: {
     return buildRemoteAuthority(scheme, id);
   }
 
-  const ssh = decodeSshAuthority(remoteAuthority);
+  const ssh = remoteAuthority;
   if (!ssh) {
     throw new Error(
-      `Remote SSH container authority: could not decode SSH authority "${remoteAuthority ?? "(none)"}". ` +
-        "Open the folder via SSH first, then reopen in container.",
+      "Remote SSH container authority: the window has no SSH authority. " +
+        "Open the folder over SSH first, then reopen in container.",
     );
   }
 
   const identity: StableWorkspaceIdentity = {
-    sshHost: ssh.sshHost,
-    sshUser: ssh.sshUser,
-    sshPort: ssh.sshPort,
     hostWorkspacePath: workspaceFolder,
     workspacePath,
   };
@@ -197,13 +194,12 @@ export async function buildContainerAuthority(params: {
     ui,
   });
 
-  // Stable fields only. The relay discovers the container, port and token
-  // per connection, so nothing volatile belongs in the authority.
+  // Stable fields only: the parent authority, plus the two paths the relay
+  // keys on. The relay discovers the container, port and token per connection,
+  // so nothing volatile belongs in the authority.
   const payload = {
-    proxy: true,
-    sshHost: ssh.sshHost,
-    sshUser: ssh.sshUser,
-    sshPort: ssh.sshPort,
+    v: 1,
+    via: ssh,
     hostWorkspacePath: workspaceFolder,
     workspacePath,
   };
@@ -211,5 +207,5 @@ export async function buildContainerAuthority(params: {
   // Encode the JSON payload as the authority id and chain the parent SSH
   // authority. VS Code splits `child@parent` and passes the parent's
   // ExecServer into the child's `resolve`.
-  return `${buildRemoteAuthority(scheme, JSON.stringify(payload))}@${remoteAuthority}`;
+  return `${buildRemoteAuthority(scheme, JSON.stringify(payload))}@${ssh}`;
 }

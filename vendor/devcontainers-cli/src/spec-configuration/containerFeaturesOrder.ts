@@ -3,16 +3,14 @@
  *  Licensed under the MIT License. See License.txt in the project root for license information.
  *--------------------------------------------------------------------------------------------*/
 
-import * as path from 'path';
 import * as jsonc from 'jsonc-parser';
-import * as os from 'os';
 import * as crypto from 'crypto';
 
 import { DEVCONTAINER_FEATURE_FILE_NAME, DirectTarballSourceInformation, Feature, FeatureSet, FilePathSourceInformation, OCISourceInformation, fetchContentsAtTarballUri } from '../spec-configuration/containerFeaturesConfiguration';
 import { LogLevel } from '../spec-utils/log';
 import { DevContainerFeature } from './configuration';
 import { CommonParams, OCIRef } from './containerCollectionsOCI';
-import { isLocalFile, readLocalFile } from '../spec-utils/pfs';
+import { fileOps } from '../spec-utils/fileOps';
 import { fetchOCIFeature } from './containerFeaturesOCI';
 import { Lockfile } from './lockfile';
 
@@ -40,6 +38,12 @@ interface FNode {
 	// Round Order Priority
 	// Effective value is always the max
 	roundPriority: number;
+}
+
+/** Scratch directory for a metadata fetch, on the CLI host when there is one. */
+async function featureTmpDir(params: CommonParams): Promise<string> {
+	const ops = fileOps(params.cliHost);
+	return ops.path.join(await ops.tmpdir(), crypto.randomUUID());
 }
 
 interface DependencyGraph {
@@ -381,11 +385,12 @@ async function _buildDependencyGraph(
 
 			case 'file-path':
 				const filePath = (current.featureSet.sourceInformation as FilePathSourceInformation).resolvedFilePath;
-				const metadataFilePath = path.join(filePath, DEVCONTAINER_FEATURE_FILE_NAME);
-				if (!isLocalFile(filePath)) {
+				const filePathOps = fileOps(params.cliHost);
+				const metadataFilePath = filePathOps.path.join(filePath, DEVCONTAINER_FEATURE_FILE_NAME);
+				if (!(await filePathOps.isFile(filePath))) {
 					throw new Error(`Metadata file '${metadataFilePath}' cannot be read for Feature '${current.userFeatureId}'.`);
 				}
-				const serialized = (await readLocalFile(metadataFilePath)).toString();
+				const serialized = (await filePathOps.readFile(metadataFilePath)).toString();
 				if (serialized) {
 					metadata = jsonc.parse(serialized) as Feature;
 				}
@@ -497,7 +502,7 @@ async function getOCIFeatureMetadata(params: CommonParams, node: FNode): Promise
 		// If the metadata is not present on the manifest, we have to fetch the entire blob
 		// to extract the 'installsAfter' property.
 		// TODO: Cache this smarter to reuse later!
-		const tmp = path.join(os.tmpdir(), crypto.randomUUID());
+		const tmp = await featureTmpDir(params);
 		const f = await fetchOCIFeature(params, node.featureSet, tmp, tmp, DEVCONTAINER_FEATURE_FILE_NAME);
 
 		if (f && f.metadata) {
@@ -519,7 +524,7 @@ async function getTgzFeatureMetadata(params: CommonParams, node: FNode, expected
 		return;
 	}
 
-	const tmp = path.join(os.tmpdir(), crypto.randomUUID());
+	const tmp = await featureTmpDir(params);
 	const result = await fetchContentsAtTarballUri(params, srcInfo.tarballUri, expectedDigest, tmp, undefined, tmp, DEVCONTAINER_FEATURE_FILE_NAME);
 	if (!result || !result.metadata) {
 		output.write(`No metadata for Feature '${node.userFeatureId}' from '${srcInfo.tarballUri}'`, LogLevel.Trace);

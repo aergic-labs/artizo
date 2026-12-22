@@ -181,5 +181,65 @@ describe("uriUtils", () => {
       ];
       expect(getHostWorkspaceFolder()).toBe("/another/host");
     });
+
+    it("reopens the carried parent authority from a v1 payload", () => {
+      const encoded = encodeAuthority(
+        "artizo-container",
+        JSON.stringify({
+          v: 1,
+          via: "kiro-ssh+abcdef",
+          hostWorkspacePath: "/host/path",
+          workspacePath: "/workspaces/x",
+        }),
+      );
+      (vscode.workspace as any).workspaceFolders = [
+        { uri: { fsPath: "/container/path", authority: encoded } },
+      ];
+      expect(getHostWorkspaceFolder()).toBe(
+        "vscode-remote://kiro-ssh+abcdef/host/path",
+      );
+    });
+
+    it("reopens a zygos-remote parent from a v1 payload", () => {
+      const encoded = encodeAuthority(
+        "artizo-container",
+        JSON.stringify({
+          v: 1,
+          via: "zygos-remote+abcdef",
+          hostWorkspacePath: "/host/path",
+          workspacePath: "/workspaces/x",
+        }),
+      );
+      (vscode.workspace as any).workspaceFolders = [
+        { uri: { fsPath: "/container/path", authority: encoded } },
+      ];
+      expect(getHostWorkspaceFolder()).toBe(
+        "vscode-remote://zygos-remote+abcdef/host/path",
+      );
+    });
+
+    it("rebuilds an ssh-remote authority for a legacy payload", () => {
+      const encoded = encodeAuthority(
+        "artizo-container",
+        JSON.stringify({
+          proxy: true,
+          sshHost: "example.com",
+          sshUser: "dev",
+          sshPort: 2222,
+          hostWorkspacePath: "/host/path",
+          workspacePath: "/workspaces/x",
+        }),
+      );
+      (vscode.workspace as any).workspaceFolders = [
+        { uri: { fsPath: "/container/path", authority: encoded } },
+      ];
+      const sshAuthority = `ssh-remote+${Buffer.from(
+        JSON.stringify({ hostName: "example.com", user: "dev", port: 2222 }),
+        "utf-8",
+      ).toString("hex")}`;
+      expect(getHostWorkspaceFolder()).toBe(
+        `vscode-remote://${sshAuthority}/host/path`,
+      );
+    });
   });
 });

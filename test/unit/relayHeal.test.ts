@@ -149,9 +149,6 @@ function makeFakeExecServer(opts: {
 }
 
 const identity: StableWorkspaceIdentity = {
-  sshHost: "34.136.190.14",
-  sshUser: "dev",
-  sshPort: 22,
   hostWorkspacePath: "/home/ubuntu/foo",
   workspacePath: "/workspaces/foo",
 };

@@ -344,10 +344,11 @@ async function connectToTarget(
     const uri = vscode.Uri.parse(`vscode-remote://${authority}/`);
     // Capture so an attached container also shows up in Recent Folders
     // for one-click reopen next time. Same skip rule as buildAuthorityAndOpen:
-    // at State 4 (RemoteSSH + owner workspace) the authority is the opaque
-    // relay payload and isn't a stable reopenable key. Here we're always on
-    // the apex (the explorer only renders where artizo.hostContext is set),
-    // so State 4 doesn't apply - but the try/catch keeps it fire-and-forget.
+    // for a devcontainer over SSH (RemoteSSH + owner workspace) the authority
+    // is the opaque relay payload and isn't a stable reopenable key. Here
+    // we're always on the apex (the explorer only renders where
+    // artizo.hostContext is set), so that case doesn't apply, but the
+    // try/catch keeps it fire-and-forget.
     try {
       const d = FolderDescriptor.fromUri(uri);
       if (d) await history.addFolders([d]);
@@ -412,9 +413,9 @@ const activeLogStreams = new Map<string, vscode.Disposable>();
  *
  * The exec runs on the apex side (where the container's daemon lives and
  * `getDockerPath()` resolves), and the channel is UI-side, so this works
- * in every state - including State 4 (apex -> SSH -> devcontainer), where a
- * terminal would open inside the devcontainer on the SSH host and couldn't
- * reach the apex's docker/wslc.
+ * in every state, including a devcontainer over SSH (apex -> SSH ->
+ * devcontainer), where a terminal would open inside the devcontainer on the
+ * SSH host and couldn't reach the apex's docker/wslc.
  *
  * Reopening logs for the same container kills the prior stream and replaces
  * it, so `docker logs -f` doesn't pile up forever-tail processes.

@@ -72,13 +72,11 @@ SHARED_FROM_ZYGOS := \
   test/unit/url.test.ts:test/unit/url.test.ts \
   test/unit/folderHistory.test.ts:test/unit/folderHistory.test.ts \
   test/unit/vscodiumFeed.test.ts:test/unit/vscodiumFeed.test.ts \
-  test/unit/temp.test.ts:test/unit/temp.test.ts \
-  test/unit/temp.retry.test.ts:test/unit/temp.retry.test.ts \
   test/unit/forkTemplates.test.ts:test/unit/forkTemplates.test.ts \
   test/unit/mergeConfig.test.ts:test/unit/mergeConfig.test.ts
 
 # Change this to update the vendored CLI. make does the rest.
-VENDOR_CLI_VERSION := v0.90.0
+VENDOR_CLI_VERSION := v0.91.0
 
 # ── Auto-setup (Make resolves these via file timestamps) ───────
 
@@ -196,6 +194,17 @@ publish-manual: package
 # no fail) when ../zygos exists and any shared file differs from the
 # zygos source. Silent when ../zygos is absent (customers building from
 # source without zygos checked out alongside).
+#
+# Comparison ignores CR-at-EOL when the local diff supports it. Committed
+# content is LF (`* text=auto eol=lf`), but a Windows checkout can still
+# materialize CRLF in one tree, which plain cmp reports as drift. Files whose
+# last line has no newline (src/common/appDirs.ts) are not covered.
+DIFF_STRIP_CR := $(shell diff --strip-trailing-cr -q /dev/null /dev/null >/dev/null 2>&1 && echo yes)
+ifeq ($(DIFF_STRIP_CR),yes)
+SAME_FILE := diff --strip-trailing-cr -q
+else
+SAME_FILE := cmp -s
+endif
 
 sync-shared:
 	@for pair in $(SHARED_FROM_ZYGOS); do \
@@ -205,7 +214,7 @@ sync-shared:
       echo "  MISSING ../zygos/$$src" >&2; \
       exit 1; \
     fi; \
-    if ! cmp -s "../zygos/$$src" "$$dst"; then \
+    if ! $(SAME_FILE) "../zygos/$$src" "$$dst" >/dev/null 2>&1; then \
       mkdir -p "$$(dirname "$$dst")"; \
       cp "../zygos/$$src" "$$dst"; \
       echo "  updated $$dst"; \
@@ -219,7 +228,7 @@ check-shared-drift:
     for pair in $(SHARED_FROM_ZYGOS); do \
       src=$${pair%%:*}; \
       dst=$${pair##*:}; \
-      if [ -f "../zygos/$$src" ] && ! cmp -s "../zygos/$$src" "$$dst"; then \
+      if [ -f "../zygos/$$src" ] && ! $(SAME_FILE) "../zygos/$$src" "$$dst" >/dev/null 2>&1; then \
         echo "  DRIFT: $$dst differs from ../zygos/$$src (run 'make sync-shared')" >&2; \
         drifted=1; \
       fi; \

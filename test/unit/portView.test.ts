@@ -99,6 +99,18 @@ describe("PortTreeItem", () => {
     expect(item.label).toBe("Web Server (3000→3001)");
   });
 
+  it("shows the container host when the target is host:port", () => {
+    const port = createPort({
+      containerPort: 5432,
+      containerHost: "db",
+      localPort: 5432,
+    });
+    const item = new PortTreeItem(port);
+
+    expect(item.label).toBe("db:5432→5432");
+    expect(item.tooltip).toContain("Container Host: db");
+  });
+
   it("shows protocol and source in description", () => {
     const port = createPort({ protocol: "tcp", source: "config" });
     const item = new PortTreeItem(port);

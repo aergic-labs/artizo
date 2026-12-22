@@ -25,20 +25,21 @@
  */
 
 import * as path from "node:path";
-import * as os from "node:os";
 import { createHash } from "node:crypto";
 import { getLogger } from "../utils/logger";
 import type { ExecServer } from "./execServerBridge";
+import { isUnsupportedExecServerError } from "./execServerErrors";
 
 /**
  * Fields that make up a workspace's stable identity in devcontainer-over-SSH.
  * The relay's meta and pid paths are derived from these; nothing volatile
  * belongs here.
+ *
+ * Paths only: relay files live on the SSH host, so they are already scoped to
+ * one host and one user's reachable filesystem. The parent authority stays out
+ * so any remote-ssh scheme can chain in.
  */
 export interface StableWorkspaceIdentity {
-  sshHost: string;
-  sshUser: string;
-  sshPort: number;
   hostWorkspacePath: string;
   workspacePath: string;
 }
@@ -52,9 +53,6 @@ export function canonicalIdentityJSON(
   identity: StableWorkspaceIdentity,
 ): string {
   return JSON.stringify({
-    sshHost: identity.sshHost,
-    sshUser: identity.sshUser,
-    sshPort: identity.sshPort,
     hostWorkspacePath: identity.hostWorkspacePath,
     workspacePath: identity.workspacePath,
   });
@@ -300,7 +298,11 @@ export async function isRelayLive(
     }
     void done.catch(() => {});
     return true;
-  } catch {
+  } catch (err) {
+    // A partial exec server (e.g. Kiro's SageMaker-derived one) rejects
+    // tcpConnect outright. That is not "relay is down"; surface it so the
+    // resolver reports the real cause instead of silently failing.
+    if (isUnsupportedExecServerError(err)) throw err;
     return false;
   }
 }
@@ -354,71 +356,3 @@ function defaultRelayScriptPath(): string {
   return path.join(process.cwd(), "dist", "relay-daemon.cjs");
 }
 
-/**
- * Decode an SSH remote authority (`ssh-remote+<hex>`) to extract host and user.
- *
- * The hex payload is a JSON object like `{"hostName":"34.136.190.14","user":"dev"}`.
- * Returns undefined if the authority isn't an SSH remote or can't be decoded.
- */
-export function decodeSshAuthority(
-  remoteAuthority: string | undefined,
-): { sshHost: string; sshUser: string; sshPort: number } | undefined {
-  if (!remoteAuthority) return undefined;
-  const plusIdx = remoteAuthority.indexOf("+");
-  if (plusIdx === -1) return undefined;
-  const scheme = remoteAuthority.substring(0, plusIdx);
-  if (!scheme.startsWith("ssh-remote")) return undefined;
-
-  const rest = remoteAuthority.substring(plusIdx + 1).trimStart();
-
-  // Form 1: hex-encoded JSON (e.g. {"hostName":"...","user":"...","port":...}).
-  try {
-    const json = Buffer.from(rest, "hex").toString("utf-8");
-    // Only treat as hex-JSON if the decoded content looks like a JSON object;
-    // otherwise plain IPv4/hostname segments (digits and a-f) can decode
-    // to a valid JSON primitive and shadow the plain-form path.
-    if (json.startsWith("{")) {
-      const parsed = JSON.parse(json) as {
-        hostName?: unknown;
-        user?: unknown;
-        port?: unknown;
-      };
-      if (typeof parsed.hostName === "string") {
-        const sshUser =
-          typeof parsed.user === "string"
-            ? parsed.user
-            : os.userInfo().username;
-        const sshPort =
-          typeof parsed.port === "number" && parsed.port > 0
-            ? parsed.port
-            : 22;
-        return { sshHost: parsed.hostName, sshUser, sshPort };
-      }
-      return undefined;
-    }
-  } catch {
-    // Not hex-JSON; fall through to the plain form.
-  }
-
-  // Form 2: plain `user@host:port`, `host:port`, `user@host`, or `host`.
-  // VS Code lowercases the authority, so uppercase letters are escaped as
-  // `\xNN` and must be unescaped before parsing.
-  const unescaped = rest.replace(/\\x([0-9a-f]{2})/g, (_, ch) =>
-    String.fromCharCode(parseInt(ch, 16)),
-  );
-  const atIdx = unescaped.lastIndexOf("@");
-  const hostPart = atIdx >= 0 ? unescaped.substring(atIdx + 1) : unescaped;
-  const sshUser =
-    atIdx >= 0 ? unescaped.substring(0, atIdx) : os.userInfo().username;
-  // Strip a trailing :port if present - ssh gets -p <port> separately.
-  const colonIdx = hostPart.lastIndexOf(":");
-  const sshHost = colonIdx >= 0 ? hostPart.substring(0, colonIdx) : hostPart;
-  let sshPort = 22;
-  if (colonIdx >= 0) {
-    const portStr = hostPart.substring(colonIdx + 1);
-    if (/^\d+$/.test(portStr)) sshPort = Number(portStr);
-  }
-  if (sshHost) return { sshHost, sshUser, sshPort };
-
-  return undefined;
-}

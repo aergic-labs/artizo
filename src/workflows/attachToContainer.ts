@@ -257,10 +257,11 @@ export async function attachToContainer(
     };
     await saveAttachConfig(attachConfig);
 
-    // Build the container authority. In State 4 (workspace-side on SSH host),
-    // this starts the relay daemon and encodes a proxy payload so the apex
-    // host can reach the container through an ssh -L tunnel. In States 1-3
-    // it emits a plain attached-container+<name> authority.
+    // Build the container authority. For a devcontainer over SSH
+    // (workspace-side on the SSH host), this starts the relay daemon and
+    // encodes a proxy payload so the apex host can reach the container
+    // through an ssh -L tunnel. Otherwise it emits a plain
+    // attached-container+<name> authority.
     //
     // The name, not the id: a replaced container keeps its name and gets a new
     // id, so re-attaching to the same workspace must find it by name (#22).

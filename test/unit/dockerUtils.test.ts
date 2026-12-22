@@ -13,7 +13,10 @@ vi.mock('vscode', () => ({
 }));
 
 import { dockerExec, dockerInspect, isContainerRunning, execFilePromise } from '../../src/utils/dockerUtils';
-import { setActiveExecServer } from '../../src/remote/execServerCache';
+import {
+  setActiveExecServer,
+  setExecServerUnavailable,
+} from '../../src/remote/execServerCache';
 
 // We mock child_process.execFile to avoid needing a real Docker daemon
 vi.mock('node:child_process', () => ({
@@ -44,7 +47,20 @@ function setupExecFileMock(stdout: string, stderr = '', exitCode = 0) {
 
 describe('dockerUtils', () => {
   describe('execFilePromise (remote)', () => {
-    afterEach(() => setActiveExecServer(undefined));
+    afterEach(() => {
+      setActiveExecServer(undefined);
+      setExecServerUnavailable(undefined);
+    });
+
+    it('throws the recorded reason when no ExecServer is cached', async () => {
+      setExecServerUnavailable(
+        "Artizo cannot reach Docker on the SSH host: the 'kiro-ssh' SSH extension does not support remote execution.",
+      );
+      await expect(execFilePromise('docker', ['ps'])).rejects.toThrow(
+        'Artizo cannot reach Docker on the SSH host',
+      );
+      expect(mockExecFile).not.toHaveBeenCalled();
+    });
 
     it('runs through the ExecServer when one is cached', async () => {
       const spawn = vi.fn(async () => ({

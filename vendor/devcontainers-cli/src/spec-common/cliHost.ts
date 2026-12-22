@@ -66,6 +66,15 @@ export function runWithCLIHost<T>(cliHost: CLIHost, fn: () => T): T {
 	return injectedCLIHost.run(cliHost, fn);
 }
 
+/**
+ * Artizo: the host bound to the current call chain, or undefined when the CLI
+ * runs locally. The file-ops shim (spec-utils/fileOps) reads this so call sites
+ * do not have to thread a host through.
+ */
+export function injectedHost(): CLIHost | undefined {
+	return injectedCLIHost.getStore();
+}
+
 // Artizo: diagnostic sink for which host the CLI ends up with.
 let cliHostLog: ((msg: string) => void) | undefined;
 export function setCLIHostLog(fn: ((msg: string) => void) | undefined) {

@@ -18,8 +18,10 @@ export async function readFeaturesConfig(params: DockerCLIParameters, pkg: Packa
 		skipFeatureAutoMapping,
 		platform,
 		noLockfile: true,
+		cliHost,
 		allowedCrossOriginAuthHosts: params.allowedCrossOriginAuthHosts,
 		ociAuthHardening: params.ociAuthHardening,
 		ociAuthDiagnostics: params.ociAuthDiagnostics,
+		ociAuthLookupKind: 'feature',
 	}, featuresTmpFolder, config, additionalFeatures);
 }
