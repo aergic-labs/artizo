@@ -11,7 +11,7 @@
  * - exec: ExecServer.spawn, adapted to the CLI's `Exec` (Node streams).
  * - ptyExec: plainExecAsPtyExec (no pty), matching the esbuild node-pty no-op.
  * - file ops: ExecServer.fs.
- * - terminate: close stdin. The Go agent will add real reaping.
+ * - terminate: close stdin. The Go exec wrapper will add real reaping.
  */
 
 import * as path from "node:path";
@@ -19,7 +19,7 @@ import { type Readable, type Writable } from "node:stream";
 import { URI } from "vscode-uri";
 import { toDockerProcess } from "../utils/dockerUtils";
 import { getLogger } from "../utils/logger";
-import { getOrCreateAgent, type AgentClient } from "./agentClient";
+import { getOrCreateExecWrapper, type ExecWrapperClient } from "./execWrapperClient";
 import type { ExecServer, RemoteFs, SpawnedCommand } from "./execServerBridge";
 
 /** The subset of the vendored `CLIHost` this implements. */
@@ -148,12 +148,13 @@ export async function createRemoteCliHost(
   const uid = parseId(await runCapture(execServer, "id", ["-u"]));
   const gid = parseId(await runCapture(execServer, "id", ["-g"]));
 
-  // Preferred: the Go agent, which holds the process handles so terminate()
-  // is real. Fallback: ExecServer.spawn, where terminate() closes stdin.
-  const agent = await getOrCreateAgent(execServer);
+  // Preferred: the Go exec wrapper, which holds the process handles so
+  // terminate() is real. Fallback: ExecServer.spawn, where terminate() closes
+  // stdin.
+  const wrapper = await getOrCreateExecWrapper(execServer);
 
   getLogger().info(
-    `[cliHost] RemoteCliHost#${hostId} execServer#${esTag} cwd=${cwd} platform=${platform} arch=${arch} home=${env.HOME ?? "(none)"} agent=${agent ? "yes" : "no"}`,
+    `[cliHost] RemoteCliHost#${hostId} execServer#${esTag} cwd=${cwd} platform=${platform} arch=${arch} home=${env.HOME ?? "(none)"} execWrapper=${wrapper ? "yes" : "no"}`,
   );
 
   const exec = async (params: ExecParams): Promise<ExecHandle> => {
@@ -161,8 +162,8 @@ export async function createRemoteCliHost(
       getLogger().info(
         `[cliHost] #${hostId} exec ${params.cmd} ${(params.args ?? []).join(" ")} (cwd=${params.cwd ?? cwd})`,
       );
-      if (agent) {
-        return agentExec(agent, params.cmd, params.args ?? [], params.cwd ?? cwd, merged);
+      if (wrapper) {
+        return wrapperExec(wrapper, params.cmd, params.args ?? [], params.cwd ?? cwd, merged);
       }
       const spawned = await spawn(params.cmd, params.args ?? [], {
         cwd: params.cwd ?? cwd,
@@ -249,14 +250,14 @@ export async function createRemoteCliHost(
   };
 }
 
-function agentExec(
-  agent: AgentClient,
+function wrapperExec(
+  wrapper: ExecWrapperClient,
   cmd: string,
   args: string[],
   cwd: string,
   env: NodeJS.ProcessEnv,
 ): ExecHandle {
-  return agent.exec({
+  return wrapper.exec({
     cmd,
     args,
     cwd,

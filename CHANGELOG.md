@@ -13,7 +13,7 @@
 
 - artizo runs UI-side only: remote work goes through the parent remote's ExecServer, and nothing is sideloaded onto the SSH host.
 - Removed the sideload bootstrap, the remote argv patch, the `ssh -L` fallback, and the apex askpass server.
-- Added a small Go agent on the SSH host so `exec` and `terminate` work through the ExecServer, which has no pid.
+- Added a small Go exec wrapper on the SSH host so `exec` and `terminate` work through the ExecServer, which has no pid.
 - Retires a sideloaded copy already on the host, using the extensions directory cached by the sideload.
 - Container authorities carry the parent remote authority verbatim, so chaining works with any remote-ssh that implements `resolveExecServer`; legacy authorities still resolve.
 

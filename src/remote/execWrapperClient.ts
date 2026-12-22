@@ -4,13 +4,13 @@
  */
 
 /**
- * Client for the remote CLI agent (go/artifact-agent).
+ * Client for the remote exec wrapper (go/exec-wrapper).
  *
- * The agent holds child-process handles on the SSH host so the vendored CLI's
- * CLIHost can implement exec + real terminate over the ExecServer (whose
- * spawn has no pid). The binary ships in the VSIX and is written to
- * `$HOME/.artizo/agent/`; this module installs it, spawns it, and speaks the
- * frame protocol.
+ * The wrapper holds child-process handles on the SSH host so the vendored
+ * CLI's CLIHost can implement exec + real terminate over the ExecServer
+ * (whose spawn has no pid). The binary ships in the VSIX and is written to
+ * `$HOME/.artizo/exec-wrapper/`; this module installs it, spawns it, and
+ * speaks the frame protocol.
  */
 
 import * as path from "node:path";
@@ -28,14 +28,14 @@ const FRAME_STDERR = 102;
 const FRAME_EXIT = 103;
 const FRAME_ERROR = 104;
 
-export interface AgentExecParams {
+export interface ExecWrapperParams {
   cmd: string;
   args?: string[];
   cwd?: string;
   env?: Record<string, string>;
 }
 
-export interface AgentExecHandle {
+export interface ExecWrapperHandle {
   stdin: Writable;
   stdout: Readable;
   stderr: Readable;
@@ -76,8 +76,8 @@ class FrameReader {
   }
 }
 
-/** RPC client over a spawned agent process. */
-export class AgentClient {
+/** RPC client over a spawned exec-wrapper process. */
+export class ExecWrapperClient {
   private nextId = 1;
   private readonly pending = new Map<number, Pending>();
   private readonly reader: FrameReader;
@@ -90,16 +90,16 @@ export class AgentClient {
     this.reader = new FrameReader((f) => this.onFrame(f));
     this.proc.stdout.onDidReceiveMessage((d) => this.reader.push(d));
     this.proc.stderr.onDidReceiveMessage((d) =>
-      this.log(`[agent] ${Buffer.from(d).toString("utf-8").trim()}`),
+      this.log(`[exec-wrapper] ${Buffer.from(d).toString("utf-8").trim()}`),
     );
     void this.proc.onExit.then((e) =>
-      this.closeAll(new Error(`agent exited (${e.status})`)),
+      this.closeAll(new Error(`exec wrapper exited (${e.status})`)),
     );
   }
 
-  exec(params: AgentExecParams): AgentExecHandle {
+  exec(params: ExecWrapperParams): ExecWrapperHandle {
     if (this.closed) {
-      throw new Error("agent is closed");
+      throw new Error("exec wrapper is closed");
     }
     const id = this.nextId++;
     const stdout = new PassThrough();
@@ -208,7 +208,7 @@ export class AgentClient {
             code?: unknown;
             signal?: unknown;
           };
-          // The agent reports code null + signal for a signalled exit,
+          // The wrapper reports code null + signal for a signalled exit,
           // matching Node's child_process convention.
           code = typeof j.code === "number" ? j.code : null;
           signal = typeof j.signal === "string" ? j.signal : null;
@@ -231,7 +231,7 @@ export class AgentClient {
         } catch {
           /* plain text */
         }
-        entry.rejectExit(new Error(msg || "agent exec failed"));
+        entry.rejectExit(new Error(msg || "exec wrapper failed"));
       });
     }
   }
@@ -259,36 +259,36 @@ export class AgentClient {
 
 let _extensionPath: string | undefined;
 
-/** Set at activation so the agent binary can be located in the extension. */
-export function setAgentExtensionPath(p: string | undefined): void {
+/** Set at activation so the exec-wrapper binary can be located in the extension. */
+export function setExecWrapperExtensionPath(p: string | undefined): void {
   _extensionPath = p;
 }
 
-const agents = new WeakMap<ExecServer, Promise<AgentClient | undefined>>();
+const wrappers = new WeakMap<ExecServer, Promise<ExecWrapperClient | undefined>>();
 
 /**
- * Start (or reuse) the agent for this ExecServer. Returns undefined when the
- * agent is unavailable, so callers fall back to `ExecServer.spawn`.
+ * Start (or reuse) the exec wrapper for this ExecServer. Returns undefined when
+ * the wrapper is unavailable, so callers fall back to `ExecServer.spawn`.
  */
-export function getOrCreateAgent(
+export function getOrCreateExecWrapper(
   execServer: ExecServer,
-): Promise<AgentClient | undefined> {
-  const cached = agents.get(execServer);
+): Promise<ExecWrapperClient | undefined> {
+  const cached = wrappers.get(execServer);
   if (cached) return cached;
-  const pending = startAgent(execServer).catch(() => undefined);
-  agents.set(execServer, pending);
+  const pending = startExecWrapper(execServer).catch(() => undefined);
+  wrappers.set(execServer, pending);
   return pending;
 }
 
 /**
- * Install and start the agent on the SSH host. Returns undefined when the
- * ExecServer lacks spawn/fs, the binary is missing, or install fails; callers
- * fall back to ExecServer.spawn.
+ * Install and start the exec wrapper on the SSH host. Returns undefined when
+ * the ExecServer lacks spawn/fs, the binary is missing, or install fails;
+ * callers fall back to ExecServer.spawn.
  */
-export async function startAgent(
+export async function startExecWrapper(
   execServer: ExecServer,
   extensionPath: string = _extensionPath ?? "",
-): Promise<AgentClient | undefined> {
+): Promise<ExecWrapperClient | undefined> {
   const spawn = execServer.spawn?.bind(execServer);
   const remoteFs = execServer.fs;
   if (!spawn || !remoteFs || !extensionPath) return undefined;
@@ -305,8 +305,8 @@ export async function startAgent(
   const localPath = path.join(
     extensionPath,
     "tools",
-    "artifact-agent",
-    `agent-${os}-${arch}`,
+    "exec-wrapper",
+    `exec-wrapper-${os}-${arch}`,
   );
   let bin: Buffer;
   try {
@@ -314,13 +314,13 @@ export async function startAgent(
     bin = await fs.readFile(localPath);
   } catch (err: unknown) {
     log(
-      `[agent] binary not found at ${localPath}: ${err instanceof Error ? err.message : String(err)}`,
+      `[exec-wrapper] binary not found at ${localPath}: ${err instanceof Error ? err.message : String(err)}`,
     );
     return undefined;
   }
 
-  const remoteDir = `${home}/.artizo/agent`;
-  const remotePath = `${remoteDir}/agent-${os}-${arch}`;
+  const remoteDir = `${home}/.artizo/exec-wrapper`;
+  const remotePath = `${remoteDir}/exec-wrapper-${os}-${arch}`;
   try {
     await remoteFs.mkdirp(remoteDir);
     const { stream, done } = await remoteFs.write(remotePath);
@@ -331,18 +331,18 @@ export async function startAgent(
     await chmod.onExit;
   } catch (err: unknown) {
     log(
-      `[agent] install failed: ${err instanceof Error ? err.message : String(err)}`,
+      `[exec-wrapper] install failed: ${err instanceof Error ? err.message : String(err)}`,
     );
     return undefined;
   }
 
   try {
     const child = await spawn(remotePath, []);
-    log(`[agent] started ${remotePath}`);
-    return new AgentClient(child, log);
+    log(`[exec-wrapper] started ${remotePath}`);
+    return new ExecWrapperClient(child, log);
   } catch (err: unknown) {
     log(
-      `[agent] spawn failed: ${err instanceof Error ? err.message : String(err)}`,
+      `[exec-wrapper] spawn failed: ${err instanceof Error ? err.message : String(err)}`,
     );
     return undefined;
   }

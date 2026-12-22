@@ -6,14 +6,14 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { PassThrough } from "node:stream";
 
-const agentExec = vi.fn();
+const wrapperExec = vi.fn();
 vi.mock("vscode", () => ({
   workspace: {
     getConfiguration: () => ({ get: (_k: string, d: unknown) => d }),
   },
 }));
-vi.mock("../../src/remote/agentClient", () => ({
-  getOrCreateAgent: vi.fn(async () => ({ exec: agentExec })),
+vi.mock("../../src/remote/execWrapperClient", () => ({
+  getOrCreateExecWrapper: vi.fn(async () => ({ exec: wrapperExec })),
 }));
 
 import { createRemoteCliHost } from "../../src/remote/remoteCliHost";
@@ -44,7 +44,7 @@ function makeExecServer() {
 }
 
 describe("RemoteCliHost missing files", () => {
-  beforeEach(() => agentExec.mockReset());
+  beforeEach(() => wrapperExec.mockReset());
 
   it("isFile returns false when the stat fails with MISSING", async () => {
     const { es } = makeExecServer();
@@ -82,10 +82,10 @@ describe("RemoteCliHost missing files", () => {
   });
 });
 
-describe("RemoteCliHost with the agent", () => {
-  beforeEach(() => agentExec.mockReset());
+describe("RemoteCliHost with the exec wrapper", () => {
+  beforeEach(() => wrapperExec.mockReset());
 
-  it("routes exec through the agent when it is available", async () => {
+  it("routes exec through the wrapper when it is available", async () => {
     const { es, spawn } = makeExecServer();
     const handle = {
       stdin: new PassThrough(),
@@ -94,13 +94,13 @@ describe("RemoteCliHost with the agent", () => {
       exit: Promise.resolve({ code: 0, signal: null }),
       terminate: vi.fn(async () => {}),
     };
-    agentExec.mockReturnValue(handle);
+    wrapperExec.mockReturnValue(handle);
 
     const host = await createRemoteCliHost(es, "/home/u/ws");
     const result = await host.exec({ cmd: "docker", args: ["ps"] });
 
     expect(result).toBe(handle);
-    expect(agentExec).toHaveBeenCalledWith({
+    expect(wrapperExec).toHaveBeenCalledWith({
       cmd: "docker",
       args: ["ps"],
       cwd: "/home/u/ws",

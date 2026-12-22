@@ -31,7 +31,7 @@ import { initVscodiumBundledVersion } from "./platform/vscodiumBundledVersion";
 import { configureDownloadCache, maybePruneCache } from "./remote/download";
 import { setActiveExecServer, setExecServerUnavailable, getActiveExecServer } from "./remote/execServerCache";
 import { wrapExecServer } from "./remote/execServerErrors";
-import { setAgentExtensionPath } from "./remote/agentClient";
+import { setExecWrapperExtensionPath } from "./remote/execWrapperClient";
 import { retireLegacySideload } from "./remote/legacySideload";
 import type { ExecServer } from "./remote/execServerBridge";
 import { registerServerDownloadPanel } from "./webviews/serverDownloadPanel";
@@ -105,8 +105,8 @@ export async function activate(
     );
   });
 
-  // Locate the remote CLI agent (tools/artifact-agent) when a workflow needs it.
-  setAgentExtensionPath(context.extensionPath);
+  // Locate the remote exec wrapper (tools/exec-wrapper) when a workflow needs it.
+  setExecWrapperExtensionPath(context.extensionPath);
 
   // Initialize the VSCodium release feed used by the code-oss fork
   // (nearest-version lookup for VSCodium REH tarballs). The bundled

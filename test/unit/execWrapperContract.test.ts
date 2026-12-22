@@ -4,8 +4,8 @@
  */
 
 /**
- * The agent frame protocol is declared twice: in `go/artifact-agent/main.go`
- * and in `src/remote/agentClient.ts`. Renumbering one side alone still
+ * The exec-wrapper frame protocol is declared twice: in
+ * `go/exec-wrapper/main.go` and in `src/remote/execWrapperClient.ts`. Renumbering one side alone still
  * typechecks and fails at runtime, so this test pins the ids together.
  */
 
@@ -21,7 +21,7 @@ function read(rel: string): string {
 
 function tsConstants(): Record<string, number> {
   const out: Record<string, number> = {};
-  for (const m of read("src/remote/agentClient.ts").matchAll(
+  for (const m of read("src/remote/execWrapperClient.ts").matchAll(
     /const (FRAME_[A-Z_]+) = (\d+);/g,
   )) {
     out[m[1]] = Number(m[2]);
@@ -31,7 +31,7 @@ function tsConstants(): Record<string, number> {
 
 function goConstants(): Record<string, number> {
   const out: Record<string, number> = {};
-  for (const m of read("go/artifact-agent/main.go").matchAll(
+  for (const m of read("go/exec-wrapper/main.go").matchAll(
     /(frame[A-Z][A-Za-z]*) +byte = (\d+)/g,
   )) {
     // frameStdinEnd -> FRAME_STDIN_END
@@ -44,14 +44,14 @@ function goConstants(): Record<string, number> {
   return out;
 }
 
-describe("agent frame contract", () => {
-  it("sends the frame ids the Go agent declares", () => {
+describe("exec-wrapper frame contract", () => {
+  it("sends the frame ids the Go wrapper declares", () => {
     const ts = tsConstants();
     const go = goConstants();
     expect(Object.keys(ts).length).toBeGreaterThan(0);
     expect(Object.keys(go).length).toBeGreaterThan(0);
     for (const [name, id] of Object.entries(ts)) {
-      expect(go[name], `${name} is missing from go/artifact-agent/main.go`).toBe(
+      expect(go[name], `${name} is missing from go/exec-wrapper/main.go`).toBe(
         id,
       );
     }

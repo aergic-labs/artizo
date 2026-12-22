@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Aergic Labs, LLC
 // SPDX-License-Identifier: AGPL-3.0-only
 //
-// Artizo remote CLI agent.
+// Artizo remote exec wrapper.
 //
 // A tiny static binary that runs on the SSH host and holds child-process
 // handles so the vendored devcontainers CLI's CLIHost can implement exec +
@@ -12,8 +12,8 @@
 //
 //	[u8 type][u32 id][u32 length][payload...]
 //
-// Client -> agent: EXEC, STDIN, STDIN_END, TERMINATE, DISPOSE, SHUTDOWN.
-// Agent -> client: STDOUT, STDERR, EXIT, ERROR.
+// Client -> wrapper: EXEC, STDIN, STDIN_END, TERMINATE, DISPOSE, SHUTDOWN.
+// Wrapper -> client: STDOUT, STDERR, EXIT, ERROR.
 package main
 
 import (

@@ -37,7 +37,7 @@
 #   OVSX_PAT environment variable (Personal Access Token from open-vsx.org)
 #   Publisher namespace claimed on Open VSX (one-time setup)
 
-.PHONY: setup check lint typecheck test test-all test-coverage coverage build package package-kiro package-vscodium release-manual publish-manual clean distclean sync-shared vscodium-versions agent agent-vet
+.PHONY: setup check lint typecheck test test-all test-coverage coverage build package package-kiro package-vscodium release-manual publish-manual clean distclean sync-shared vscodium-versions exec-wrapper exec-wrapper-vet
 
 # ── Sentinel files ─────────────────────────────────────────────
 
@@ -108,7 +108,7 @@ setup: $(VENDOR_CLI)
 check: $(NODE_MODULES) $(VENDOR_CLI) $(VENDOR_NM) check-shared-drift lint test-all
 	@echo "=== All checks passed ==="
 
-lint: agent-vet
+lint: exec-wrapper-vet
 	npm run lint
 
 typecheck:
@@ -136,31 +136,31 @@ coverage:
 
 # ── Build ──────────────────────────────────────────────────────
 
-# Cross-compile the remote CLI agent (Go). Source in go/artifact-agent/,
-# binaries land in tools/artifact-agent/ (gitignored, shipped in the VSIX).
-agent:
-	mkdir -p tools/artifact-agent
-	cd go/artifact-agent && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o ../../tools/artifact-agent/agent-linux-x64 .
-	cd go/artifact-agent && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o ../../tools/artifact-agent/agent-linux-arm64 .
-	cd go/artifact-agent && CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -ldflags="-s -w" -o ../../tools/artifact-agent/agent-darwin-x64 .
-	cd go/artifact-agent && CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags="-s -w" -o ../../tools/artifact-agent/agent-darwin-arm64 .
+# Cross-compile the remote exec wrapper (Go). Source in go/exec-wrapper/,
+# binaries land in tools/exec-wrapper/ (gitignored, shipped in the VSIX).
+exec-wrapper:
+	mkdir -p tools/exec-wrapper
+	cd go/exec-wrapper && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o ../../tools/exec-wrapper/exec-wrapper-linux-x64 .
+	cd go/exec-wrapper && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o ../../tools/exec-wrapper/exec-wrapper-linux-arm64 .
+	cd go/exec-wrapper && CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -ldflags="-s -w" -o ../../tools/exec-wrapper/exec-wrapper-darwin-x64 .
+	cd go/exec-wrapper && CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags="-s -w" -o ../../tools/exec-wrapper/exec-wrapper-darwin-arm64 .
 
-# go vet on the agent source. Runs on `make lint`/`make check`.
-agent-vet:
-	cd go/artifact-agent && go vet ./...
+# go vet on the exec wrapper source. Runs on `make lint`/`make check`.
+exec-wrapper-vet:
+	cd go/exec-wrapper && go vet ./...
 
-build: $(NODE_MODULES) $(VENDOR_CLI) $(VENDOR_NM) typecheck agent-vet agent
+build: $(NODE_MODULES) $(VENDOR_CLI) $(VENDOR_NM) typecheck exec-wrapper-vet exec-wrapper
 	npm run build
 	@echo "Bundle built in dist/. Run 'make package' to create VSIX files."
 
-package: $(NODE_MODULES) $(VENDOR_CLI) $(VENDOR_NM) check-shared-drift agent
+package: $(NODE_MODULES) $(VENDOR_CLI) $(VENDOR_NM) check-shared-drift exec-wrapper
 	npm run package:kiro
 	npm run package:vscodium
 
-package-kiro: $(NODE_MODULES) $(VENDOR_CLI) $(VENDOR_NM) check-shared-drift agent
+package-kiro: $(NODE_MODULES) $(VENDOR_CLI) $(VENDOR_NM) check-shared-drift exec-wrapper
 	npm run package:kiro
 
-package-vscodium: $(NODE_MODULES) $(VENDOR_CLI) $(VENDOR_NM) check-shared-drift agent
+package-vscodium: $(NODE_MODULES) $(VENDOR_CLI) $(VENDOR_NM) check-shared-drift exec-wrapper
 	npm run package:vscodium
 
 # ── Release ────────────────────────────────────────────────────
@@ -255,7 +255,7 @@ vscodium-versions:
 
 clean:
 	rm -f artizo-*.vsix
-	rm -rf dist coverage tools/artifact-agent
+	rm -rf dist coverage tools/exec-wrapper
 
 distclean: clean
 	rm -rf node_modules

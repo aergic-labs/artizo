@@ -21,18 +21,18 @@ vi.mock("vscode", () => ({
   },
 }));
 import {
-  AgentClient,
-  getOrCreateAgent,
-  setAgentExtensionPath,
-} from "../../src/remote/agentClient";
+  ExecWrapperClient,
+  getOrCreateExecWrapper,
+  setExecWrapperExtensionPath,
+} from "../../src/remote/execWrapperClient";
 import { createRemoteCliHost } from "../../src/remote/remoteCliHost";
 import type { ExecServer, SpawnedCommand } from "../../src/remote/execServerBridge";
 
 /**
- * Fake spawned agent process: decodes frames written to stdin and lets the test
+ * Fake spawned exec-wrapper process: decodes frames written to stdin and lets the test
  * push frames back through stdout.
  */
-function fakeAgent() {
+function fakeWrapper() {
   const frames: Array<{ type: number; id: number; payload: Buffer }> = [];
   const stdoutCbs: Array<(d: Uint8Array) => void> = [];
   const stderrCbs: Array<(d: Uint8Array) => void> = [];
@@ -80,18 +80,18 @@ function fakeAgent() {
 
 const flush = () => new Promise((r) => setImmediate(r));
 
-describe("AgentClient", () => {
+describe("ExecWrapperClient", () => {
   it("sends EXEC and routes stdout/stderr/exit back", async () => {
-    const agent = fakeAgent();
-    const client = new AgentClient(agent.proc);
+    const wrapper = fakeWrapper();
+    const client = new ExecWrapperClient(wrapper.proc);
 
     const handle = client.exec({ cmd: "ls", args: ["-l"], cwd: "/tmp", env: { A: "1" } });
     await flush();
 
-    expect(agent.frames).toHaveLength(1);
-    expect(agent.frames[0].type).toBe(1);
-    expect(agent.frames[0].id).toBe(1);
-    expect(JSON.parse(agent.frames[0].payload.toString())).toEqual({
+    expect(wrapper.frames).toHaveLength(1);
+    expect(wrapper.frames[0].type).toBe(1);
+    expect(wrapper.frames[0].id).toBe(1);
+    expect(JSON.parse(wrapper.frames[0].payload.toString())).toEqual({
       cmd: "ls",
       args: ["-l"],
       cwd: "/tmp",
@@ -104,9 +104,9 @@ describe("AgentClient", () => {
     handle.stderr.on("data", (d: Buffer) => err.push(d));
 
     // Deliberately split the frames across reads to exercise buffering.
-    agent.sendFrame(101, 1, Buffer.from("hello"), true);
-    agent.sendFrame(102, 1, Buffer.from("oops"), true);
-    agent.sendFrame(103, 1, Buffer.from(JSON.stringify({ code: 3 })), true);
+    wrapper.sendFrame(101, 1, Buffer.from("hello"), true);
+    wrapper.sendFrame(102, 1, Buffer.from("oops"), true);
+    wrapper.sendFrame(103, 1, Buffer.from(JSON.stringify({ code: 3 })), true);
     await flush();
 
     expect(Buffer.concat(out).toString()).toBe("hello");
@@ -115,8 +115,8 @@ describe("AgentClient", () => {
   });
 
   it("writes STDIN and STDIN_END frames", async () => {
-    const agent = fakeAgent();
-    const client = new AgentClient(agent.proc);
+    const wrapper = fakeWrapper();
+    const client = new ExecWrapperClient(wrapper.proc);
     const handle = client.exec({ cmd: "cat" });
     await flush();
 
@@ -124,86 +124,86 @@ describe("AgentClient", () => {
     handle.stdin.end();
     await flush();
 
-    const types = agent.frames.map((f) => f.type);
+    const types = wrapper.frames.map((f) => f.type);
     expect(types).toEqual([1, 2, 3]);
-    expect(agent.frames[1].payload.toString()).toBe("abc");
+    expect(wrapper.frames[1].payload.toString()).toBe("abc");
   });
 
   it("sends TERMINATE for terminate()", async () => {
-    const agent = fakeAgent();
-    const client = new AgentClient(agent.proc);
+    const wrapper = fakeWrapper();
+    const client = new ExecWrapperClient(wrapper.proc);
     const handle = client.exec({ cmd: "sleep", args: ["10"] });
     await flush();
 
     await handle.terminate();
     await flush();
 
-    expect(agent.frames.map((f) => f.type)).toEqual([1, 4]);
-    expect(agent.frames[1].id).toBe(1);
+    expect(wrapper.frames.map((f) => f.type)).toEqual([1, 4]);
+    expect(wrapper.frames[1].id).toBe(1);
   });
 
-  it("rejects pending execs when the agent exits", async () => {
-    const agent = fakeAgent();
-    const client = new AgentClient(agent.proc);
+  it("rejects pending execs when the wrapper exits", async () => {
+    const wrapper = fakeWrapper();
+    const client = new ExecWrapperClient(wrapper.proc);
     const handle = client.exec({ cmd: "sleep", args: ["10"] });
     const settled = handle.exit.catch((e: Error) => e);
     await flush();
 
-    agent.exitResolve({ status: 1 });
+    wrapper.exitResolve({ status: 1 });
     await flush();
 
-    expect((await settled as Error).message).toMatch(/agent exited/);
+    expect((await settled as Error).message).toMatch(/exec wrapper exited/);
   });
 
-  it("surfaces agent ERROR frames as rejection with the parsed message", async () => {
-    const agent = fakeAgent();
-    const client = new AgentClient(agent.proc);
+  it("surfaces wrapper ERROR frames as rejection with the parsed message", async () => {
+    const wrapper = fakeWrapper();
+    const client = new ExecWrapperClient(wrapper.proc);
     const handle = client.exec({ cmd: "nope" });
     const settled = handle.exit.catch((e: Error) => e);
     await flush();
 
-    agent.sendFrame(104, 1, Buffer.from(JSON.stringify({ message: "no such file" })));
+    wrapper.sendFrame(104, 1, Buffer.from(JSON.stringify({ message: "no such file" })));
     await flush();
 
     expect(((await settled) as Error).message).toBe("no such file");
   });
 
-  it("rejects exec() after the agent exits", async () => {
-    const agent = fakeAgent();
-    const client = new AgentClient(agent.proc);
-    agent.exitResolve({ status: 0 });
+  it("rejects exec() after the wrapper exits", async () => {
+    const wrapper = fakeWrapper();
+    const client = new ExecWrapperClient(wrapper.proc);
+    wrapper.exitResolve({ status: 0 });
     await flush();
 
     expect(() => client.exec({ cmd: "ls" })).toThrow(/closed/);
   });
 });
 
-describe("getOrCreateAgent", () => {
+describe("getOrCreateExecWrapper", () => {
   it("returns undefined and does not cache without an extension path", async () => {
-    setAgentExtensionPath(undefined);
+    setExecWrapperExtensionPath(undefined);
     const es = { tcpConnect: vi.fn() } as unknown as ExecServer;
-    await expect(getOrCreateAgent(es)).resolves.toBeUndefined();
+    await expect(getOrCreateExecWrapper(es)).resolves.toBeUndefined();
   });
 
   it("caches one promise per ExecServer", async () => {
-    setAgentExtensionPath("/nonexistent-extension");
+    setExecWrapperExtensionPath("/nonexistent-extension");
     const es = {
       tcpConnect: vi.fn(),
       spawn: vi.fn(),
       fs: {},
       env: async () => ({ env: {}, osPlatform: "linux" }),
     } as unknown as ExecServer;
-    const a = getOrCreateAgent(es);
-    const b = getOrCreateAgent(es);
+    const a = getOrCreateExecWrapper(es);
+    const b = getOrCreateExecWrapper(es);
     expect(a).toBe(b);
-    // Binary is missing, so the agent is unavailable.
+    // Binary is missing, so the wrapper is unavailable.
     await expect(a).resolves.toBeUndefined();
   });
 });
 
 describe("RemoteCliHost exec fallback", () => {
-  it("uses ExecServer.spawn when the agent is unavailable", async () => {
-    setAgentExtensionPath(undefined);
+  it("uses ExecServer.spawn when the wrapper is unavailable", async () => {
+    setExecWrapperExtensionPath(undefined);
     const writes: Uint8Array[] = [];
     const spawn = vi.fn(async () => {
       let exitResolve!: (v: { status: number }) => void;
