@@ -53,6 +53,7 @@ vi.mock("vscode", () => {
     dispose = vi.fn();
   }
   return {
+  version: "1.100.0",
   TreeItem,
   TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
   ThemeIcon,

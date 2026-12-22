@@ -13,6 +13,11 @@
 - The PR workflow no longer repeats the `check` matrix that `ci` already runs on branch pushes; `package` starts immediately.
 - CI runs `npm audit --audit-level=high` and fails the run on a high or critical advisory.
 
+### Fixed
+
+- Extension installs now pick the newest stable Open VSX version compatible with the IDE's VS Code engine version instead of blindly installing the latest pre-release or incompatible version (#28).
+- Copying an already-installed extension from the host now uses the local extension's `package.json` version and platform instead of stamping the registry's latest version onto it (#28).
+
 ## [0.11.8] - 2026-12-15
 
 ### Added

@@ -4,6 +4,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import * as fs from "node:fs";
 
 vi.mock("../../src/utils/logger", () => ({
   getLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }),
@@ -43,6 +44,7 @@ vi.mock("node:fs", () => ({
   })),
   unlink: vi.fn(),
   writeFileSync: vi.fn(),
+  readFileSync: vi.fn(),
   mkdirSync: vi.fn(),
   rmSync: vi.fn(),
 }));
@@ -723,6 +725,60 @@ describe("extensionInstaller", () => {
         expect(results[0].success).toBe(true);
         // httpDownload should not be called (copied from local)
         expect(mockHttpDownload).not.toHaveBeenCalled();
+      });
+
+      it("registers the local package.json version instead of the registry latest (#28)", async () => {
+        const localDir =
+          "/home/user/.vscode-oss/extensions/pub.ext-0.3.3113-linux-x64";
+        vi.mocked(fs.readFileSync).mockReturnValueOnce(
+          JSON.stringify({
+            name: "ext",
+            publisher: "pub",
+            version: "0.3.3113",
+            displayName: "Local Ext",
+          }),
+        );
+
+        mockHttpGet.mockResolvedValue(
+          JSON.stringify({
+            version: "0.4.3160",
+            files: { download: "https://example.com/0.4.3160.vsix" },
+          }),
+        );
+
+        const logs: string[] = [];
+        const localInstaller = new ExtensionInstaller({
+          marketplaceOptions: {
+            httpGet: mockHttpGet,
+            httpDownload: mockHttpDownload,
+          },
+          host: createMockHost() as any,
+          extensionsDir: "/tmp/test-extensions",
+          localExtensionProvider: () => localDir,
+        });
+
+        setupExecFileResponses([
+          { stdout: "" }, // mkdir -p extensions dir
+          { stdout: "" }, // mkdir -p destination ext folder
+          { stdout: "", exitCode: 1 }, // cat extensions.json
+        ]);
+
+        const results = await localInstaller.installExtensions(
+          "container1",
+          ["pub.ext"],
+          undefined,
+          (line) => logs.push(line),
+        );
+
+        expect(results).toHaveLength(1);
+        expect(results[0].success).toBe(true);
+        expect(mockHttpDownload).not.toHaveBeenCalled();
+        expect(
+          logs.some((l) =>
+            l.includes("/tmp/test-extensions/pub.ext-0.3.3113-linux-x64"),
+          ),
+        ).toBe(true);
+        expect(logs.some((l) => l.includes("0.4.3160"))).toBe(false);
       });
     });
 
