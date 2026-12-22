@@ -21,7 +21,6 @@
 
 - `forwardPorts` entries of the form `"host:port"` forward to that host inside the container instead of `127.0.0.1`, so Compose service names work. Loopback aliases (`localhost`, `127.0.0.1`) are treated as the bare port.
 - The sidebar lists `"host:port"` entries and writes spec-valid entries, with the label in `portsAttributes` instead of an invalid object entry.
-- The SSH-host relay creates `/tmp/.artizo/relays` on start, so relay reuse and heal work on a host that has not run it before.
 - Devcontainer features and the feature lockfile stage on the SSH host instead of the apex, so `features` work in remote windows.
 - Compose services with a `build:` block resolve their Dockerfile on the SSH host instead of the apex, so Compose builds work from a Windows apex.
 
@@ -40,8 +39,15 @@
 
 ### Fixed
 
+<<<<<<< HEAD
 - Extension installs now pick the newest stable Open VSX version compatible with the IDE's VS Code engine version instead of blindly installing the latest pre-release or incompatible version (#28).
 - Copying an already-installed extension from the host now uses the local extension's `package.json` version and platform instead of stamping the registry's latest version onto it (#28).
+=======
+- `forwardPorts` entries of the form `"host:port"` forward to that host inside the container instead of `127.0.0.1`, so Compose service names work. Loopback aliases (`localhost`, `127.0.0.1`) are treated as the bare port.
+- The sidebar lists `"host:port"` entries and writes spec-valid entries, with the label in `portsAttributes` instead of an invalid object entry.
+- Devcontainer features and the feature lockfile stage on the SSH host instead of the apex, so `features` work in remote windows.
+- Compose services with a `build:` block resolve their Dockerfile on the SSH host instead of the apex, so Compose builds work from a Windows apex.
+>>>>>>> c489d89 (docs(changelog): drop the stale shared-relay-path bullet)
 
 ## [0.11.8] - 2026-12-15
 
