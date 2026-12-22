@@ -17,8 +17,9 @@ Reduces friction when developing for linux-centric targets on Windows or macOS.
 
 <!-- BEGIN:features-head -->
 - **SSH remotes** - open folders on a remote SSH host and run
-devcontainers from there. Artizo installs itself onto the remote
-on first connect.
+devcontainers from there. Requires a remote-ssh extension that exposes
+an ExecServer ([Zygos Remote SSH](https://github.com/aergic-labs/zygos));
+most others do not implement `resolveExecServer`.
 - **Container provisioning** - image, Dockerfile, or Docker Compose
 - **WSL Containers (wslc)** - on Windows, run devcontainers under WSL
   without Docker Desktop
@@ -37,14 +38,8 @@ on first connect.
 - **Port forwarding** - auto-detect and forward container ports
 - **Extension install** - install extensions from devcontainer.json
 config into the container
-- **Extension mirroring** - copy locally-installed extensions onto SSH
-remotes during setup
 - **SSH agent forwarding** - use host SSH keys inside the container
 - **Git config copy** - mirror host `.gitconfig` into the container
-- **Zygos integration** - when [Zygos](https://github.com/aergic-labs/zygos)
-  is installed as the remote-ssh plugin, Artizo uses its ExecServer API to
-  connect to devcontainers without a second SSH authentication or
-  password prompt
 <!-- END:features-tail -->
 
 ## Why
@@ -66,6 +61,9 @@ reimplementing the IDE integration layer from scratch.
     (WSL Containers CLI) runs devcontainers without Docker Desktop.
     Must be installed and working. Enable **Use Wslc If Installed** in
     settings to use it.
+- For containers on an SSH host, a remote-ssh extension that exposes an
+  ExecServer ([Zygos Remote SSH](https://github.com/aergic-labs/zygos)).
+  Most remote-ssh extensions do not implement `resolveExecServer`.
 
 Everything else is bundled with the extension.
 <!-- END:requirements-tail -->
@@ -86,7 +84,7 @@ Everything else is bundled with the extension.
 | `artizo.dotfiles.targetPath` | `~/dotfiles` | Target path for dotfiles inside the container. |
 | `artizo.logLevel` | `info` | Output channel log level: `info`, `debug`, `trace`. |
 | `artizo.fileLog` | `false` | Append logs to one file in the platform state directory so logs survive an SSH window close. |
-| `artizo.remote.ssh.mirrorExtensions` | `false` | Copy locally-installed extensions to the SSH remote host during setup. |
+| `artizo.forwardAuthToken` | `true` | Copy the local IDE sign-in token into containers on setup so the server inside can authenticate on its own. Currently applies to Kiro only. |
 | `artizo.serverDownload` | `{}` | Server download config. Use the wizard (**Artizo: Configure Server Download**) instead of editing directly. |
 <!-- END:configuration -->
 

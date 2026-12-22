@@ -56,7 +56,6 @@ const RESTRICTED = [
   "artizo.dotfiles.targetPath",
   "artizo.copyGitConfig",
   "artizo.fileLog",
-  "artizo.remote.ssh.mirrorExtensions",
 ];
 
 describe("manifest scopes", () => {

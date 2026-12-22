@@ -36,8 +36,7 @@
         "artizo.dotfiles.installCommand",
         "artizo.dotfiles.targetPath",
         "artizo.copyGitConfig",
-        "artizo.fileLog",
-        "artizo.remote.ssh.mirrorExtensions"
+        "artizo.fileLog"
       ]
     },
     "virtualWorkspaces": {
@@ -522,11 +521,6 @@
           "type": "boolean",
           "default": false,
           "description": "Append logs to one file in the platform state directory (for example ~/.local/state/artizo/artizo.log on Linux) so logs survive an SSH window close and appear in one tailable file across windows."
-        },
-        "artizo.remote.ssh.mirrorExtensions": {
-          "type": "boolean",
-          "default": false,
-          "description": "Copy locally-installed extensions to the SSH remote host during setup. Opt in by enabling this setting."
         },
         "artizo.forwardAuthToken": {
           "type": "boolean",
