@@ -12,17 +12,33 @@
  * the ExecServer when one is active. Local windows keep using `node:fs`.
  */
 
-import { getActiveExecServer } from "../remote/execServerCache";
+import {
+  getActiveExecServer,
+  getExecServerUnavailable,
+} from "../remote/execServerCache";
 import type { RemoteFs } from "../remote/execServerBridge";
 
 /** Reader for a config file (absolute, target-side path). */
 export type ReadFileFn = (path: string) => Promise<Buffer>;
 
+function resolveRemoteFs(): RemoteFs | undefined {
+  const execServer = getActiveExecServer();
+  if (execServer) {
+    if (!execServer.fs) {
+      throw new Error("Remote ExecServer does not support filesystem operations");
+    }
+    return execServer.fs;
+  }
+  const reason = getExecServerUnavailable();
+  if (reason) throw new Error(reason);
+  return undefined;
+}
+
 /** Read a config file from the remote when an ExecServer is active, else local. */
 export async function readConfigFileBuffer(path: string): Promise<Buffer> {
-  const execServer = getActiveExecServer();
-  if (execServer?.fs) {
-    return readAll(execServer.fs, path);
+  const remoteFs = resolveRemoteFs();
+  if (remoteFs) {
+    return readAll(remoteFs, path);
   }
   const fs = await import("node:fs/promises");
   return fs.readFile(path);
@@ -42,10 +58,10 @@ export async function writeTempConfigFile(
   name: string,
   content: string,
 ): Promise<string> {
-  const execServer = getActiveExecServer();
-  if (execServer?.fs) {
+  const remoteFs = resolveRemoteFs();
+  if (remoteFs) {
     const remotePath = `/tmp/${name}`;
-    const { stream, done } = await execServer.fs.write(remotePath);
+    const { stream, done } = await remoteFs.write(remotePath);
     stream.write(new Uint8Array(Buffer.from(content, "utf-8")));
     stream.end();
     await done;
@@ -61,10 +77,10 @@ export async function writeTempConfigFile(
 
 /** Remove a temporary config file on the target side. Best-effort. */
 export async function removeTempConfigFile(path: string): Promise<void> {
-  const execServer = getActiveExecServer();
-  if (execServer?.fs) {
+  const remoteFs = resolveRemoteFs();
+  if (remoteFs) {
     try {
-      await execServer.fs.rm(path);
+      await remoteFs.rm(path);
     } catch {
       /* missing */
     }

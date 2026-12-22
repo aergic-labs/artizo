@@ -10,7 +10,9 @@ const { mockSpawn, mockCreateServer, mockFs } = vi.hoisted(() => ({
   mockCreateServer: vi.fn(),
   mockFs: {
     appendFileSync: vi.fn(),
+    readFileSync: vi.fn(() => String(process.pid)),
     writeFileSync: vi.fn(),
+    renameSync: vi.fn(),
     unlinkSync: vi.fn(),
     mkdirSync: vi.fn(),
     chmodSync: vi.fn(),
@@ -70,9 +72,15 @@ describe("relayDaemon", () => {
           },
         );
 
+        const stderrHandlers: Array<(chunk: Buffer) => void> = [];
         const child = {
           stdin: { on: vi.fn() },
-          stdout: { pipe: vi.fn() },
+          stdout: { pipe: vi.fn(), once: vi.fn() },
+          stderr: {
+            on: vi.fn((ev: string, cb: (chunk: Buffer) => void) => {
+              if (ev === "data") stderrHandlers.push(cb);
+            }),
+          },
           on: vi.fn(),
           kill: vi.fn(),
         };
@@ -84,6 +92,10 @@ describe("relayDaemon", () => {
         expect(mockCreateServer).toHaveBeenCalledWith(
           { pauseOnConnect: true },
           expect.any(Function),
+        );
+        expect(mockFs.mkdirSync).toHaveBeenCalledWith(
+          "/tmp/artizo-1000",
+          { recursive: true },
         );
         expect(mockFs.mkdirSync).toHaveBeenCalledWith(
           "/tmp/artizo-1000",
@@ -100,11 +112,20 @@ describe("relayDaemon", () => {
           expect.any(String),
           { mode: 0o600 },
         );
+        const tmpMetaPath = `${cfg.metaFile}.tmp.${process.pid}`;
         const metaCall = mockFs.writeFileSync.mock.calls.find(
-          (c) => c[0] === cfg.metaFile,
+          (c) => c[0] === tmpMetaPath,
         );
         expect(metaCall).toBeDefined();
         expect(metaCall![2]).toEqual({ mode: 0o600 });
+        expect(mockFs.renameSync).toHaveBeenCalledWith(tmpMetaPath, cfg.metaFile);
+        // metaFile must be renamed into place before pidFile is written.
+        const renameOrder = mockFs.renameSync.mock.invocationCallOrder[0];
+        const pidWriteIdx = mockFs.writeFileSync.mock.calls.findIndex(
+          (c) => c[0] === cfg.pidFile,
+        );
+        const pidOrder = mockFs.writeFileSync.mock.invocationCallOrder[pidWriteIdx];
+        expect(renameOrder).toBeLessThan(pidOrder);
         expect(JSON.parse(metaCall![1] as string)).toMatchObject({
           hostNodePath: cfg.hostNodePath,
           nodePath: cfg.nodePath,
@@ -139,8 +160,40 @@ describe("relayDaemon", () => {
         expect(socket.pipe).toHaveBeenCalledWith(child.stdin);
         expect(child.stdout.pipe).toHaveBeenCalledWith(socket);
         expect(socket.resume).toHaveBeenCalled();
+
+        // docker exec stderr is logged.
+        stderrHandlers[0]?.(Buffer.from("No such container\n"));
+        expect(mockFs.appendFileSync).toHaveBeenCalledWith(
+          cfg.logFile,
+          expect.stringContaining("docker exec stderr: No such container"),
+        );
       } finally {
         vi.useRealTimers();
+      }
+    });
+
+    it("does not unlink pidFile when another relay owns it", () => {
+      mockFs.unlinkSync.mockClear();
+      mockFs.readFileSync.mockReturnValueOnce("999999");
+
+      let serverErrorHandler: ((err: Error) => void) | undefined;
+      const server = {
+        listen: vi.fn(),
+        address: vi.fn(() => ({ port: 5000 })),
+        on: vi.fn((ev: string, cb: (err: Error) => void) => {
+          if (ev === "error") serverErrorHandler = cb;
+        }),
+      };
+      mockCreateServer.mockReturnValue(server);
+      const exitSpy = vi
+        .spyOn(process, "exit")
+        .mockImplementation((() => undefined) as never);
+      try {
+        startRelay(makeConfig());
+        serverErrorHandler!(new Error("EADDRINUSE"));
+        expect(mockFs.unlinkSync).not.toHaveBeenCalled();
+      } finally {
+        exitSpy.mockRestore();
       }
     });
   });

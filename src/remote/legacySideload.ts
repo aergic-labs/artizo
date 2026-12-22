@@ -26,7 +26,7 @@
 import * as vscode from "vscode";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { parse, parseTree, type Node } from "jsonc-parser";
+import { parse, parseTree, type Node, type ParseError } from "jsonc-parser";
 import { getLogger } from "../utils/logger";
 
 const SIDELOAD_MARKER = ".artizo-sideloaded";
@@ -201,9 +201,11 @@ async function dropIndexEntries(
   // Splice from the end so earlier offsets stay valid. Deletion only: every
   // other byte is written back unchanged.
   const out = applyRanges(text, ranges);
-  // Sanity: never write something that no longer parses.
-  if (parse(out) === undefined) {
-    log.warn("[legacy-sideload] parsed index is empty; skipping write");
+  // Sanity: never write something with parse errors or non-array output.
+  const errors: ParseError[] = [];
+  const reparsed = parse(out, errors);
+  if (!Array.isArray(reparsed) || errors.length > 0) {
+    log.warn("[legacy-sideload] reparsed index is invalid; skipping write");
     return;
   }
   await vscode.workspace.fs.writeFile(indexUri, new TextEncoder().encode(out));
@@ -228,23 +230,56 @@ export function applyRanges(
   return out;
 }
 
-/** Character ranges of array elements matching `folderName` / `extId`. */
+/** Character ranges of array elements matching `folderName`. */
 export function entryRanges(
   text: string,
   folderName: string,
-  extId: string,
+  _extId?: string,
 ): Array<[number, number]> {
   const root = parseTree(text);
   if (!root || root.type !== "array") return [];
   const children = root.children ?? [];
-  const ranges: Array<[number, number]> = [];
+  const matched: number[] = [];
 
   for (let i = 0; i < children.length; i++) {
     const element = children[i];
     if (element.type !== "object") continue;
-    if (!elementMatches(text, element, folderName, extId)) continue;
-    ranges.push(removalRange(text, children, i));
+    if (!elementMatches(text, element, folderName)) continue;
+    matched.push(i);
   }
+  if (matched.length === 0) return [];
+  if (matched.length === children.length) {
+    const last = children[children.length - 1];
+    return [[children[0].offset, last.offset + last.length]];
+  }
+
+  // Group contiguous matched indices into non-overlapping removal runs so
+  // adjacent matches (including the last element) never splice the closing `]`.
+  const ranges: Array<[number, number]> = [];
+  let runStart = matched[0];
+  let runEnd = matched[0];
+  const flushRun = () => {
+    if (runEnd < children.length - 1) {
+      // Survivor follows: delete from runStart up to the start of the next survivor.
+      ranges.push([children[runStart].offset, children[runEnd + 1].offset]);
+    } else {
+      // Trailing run with a survivor before runStart: delete from end of previous
+      // survivor (eating its trailing comma) through the end of the last element.
+      const prev = children[runStart - 1];
+      const last = children[runEnd];
+      ranges.push([prev.offset + prev.length, last.offset + last.length]);
+    }
+  };
+  for (let k = 1; k < matched.length; k++) {
+    if (matched[k] === runEnd + 1) {
+      runEnd = matched[k];
+    } else {
+      flushRun();
+      runStart = matched[k];
+      runEnd = matched[k];
+    }
+  }
+  flushRun();
   return ranges;
 }
 
@@ -252,15 +287,10 @@ function elementMatches(
   text: string,
   element: Node,
   folderName: string,
-  extId: string,
 ): boolean {
-  const relative = stringProperty(text, element, "relativeLocation");
-  if (relative === folderName) return true;
-  const identifier = objectProperty(text, element, "identifier");
-  if (!identifier) return false;
-  return (
-    stringProperty(text, identifier, "id")?.toLowerCase() === extId.toLowerCase()
-  );
+  // Match by relativeLocation only so a deliberate non-sideloaded install of
+  // the same extension id (lacking the sideload marker) is never stripped.
+  return stringProperty(text, element, "relativeLocation") === folderName;
 }
 
 function objectProperty(
@@ -291,38 +321,6 @@ function stringProperty(
 
 function unquote(raw: string): string {
   return raw.replace(/^"|"$/g, "");
-}
-
-/** Range covering element `index` plus its separator, so no stray comma stays. */
-function removalRange(
-  text: string,
-  children: Node[],
-  index: number,
-): [number, number] {
-  const element = children[index];
-  let start = element.offset;
-  let end = element.offset + element.length;
-
-  const isWhitespace = (ch: string | undefined) =>
-    ch !== undefined && /\s/.test(ch);
-
-  if (index < children.length - 1) {
-    let j = end;
-    while (isWhitespace(text[j])) j++;
-    if (text[j] === ",") {
-      j++;
-      while (isWhitespace(text[j])) j++;
-    }
-    end = j;
-  } else if (index > 0) {
-    let j = start - 1;
-    while (j >= 0 && isWhitespace(text[j])) j--;
-    if (text[j] === ",") {
-      start = j;
-      while (start > 0 && isWhitespace(text[start - 1])) start--;
-    }
-  }
-  return [start, end];
 }
 
 /** Move the folder beside the extensions dir; best effort. */

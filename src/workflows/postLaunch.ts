@@ -17,6 +17,8 @@ import * as vscode from "vscode";
 import { getPlatformAdapter } from "../platform";
 import { getLogger } from "../utils/logger";
 import { getTier, ExecutionTier } from "../host/state";
+import { getActiveExecServer } from "../remote/execServerCache";
+import { wrapExecServer } from "../remote/execServerErrors";
 import { buildContainerAuthority } from "../remote/sshContainerAuthority";
 import { getProductInfo, type ProductInfo } from "../remote/productInfo";
 import { readConfigFileText, writeTempConfigFile } from "../config/configFileIO";
@@ -77,13 +79,16 @@ export async function connectToContainer(
     progress?.report({ message });
     ui.showBuildLog(`${BRAND_PREFIX} ${message}`);
   };
+  // Dual-write: install lines go to the build log (where the user is
+  // watching the launch) in addition to the diagnostic log channel.
+  const onLog = (text: string) => ui.showBuildLog(`${BRAND_PREFIX} ${text}`);
 
   try {
     const serverName = (await getPlatformAdapter()).serverApplicationName;
 
     throwIfCancelled(token);
     report(`Ensuring server is installed...`);
-    await serverManager.ensureInstalled(containerId, remoteUser);
+    await serverManager.ensureInstalled(containerId, remoteUser, onLog);
 
     // Resolve remoteUser via preflight (cached). Falls back to undefined
     // if the user doesn't exist in the image, so extension install and
@@ -94,10 +99,6 @@ export async function connectToContainer(
     if (config) {
       throwIfCancelled(token);
       report("Installing extensions...");
-      // Dual-write: install lines go to the build log (where the user is
-      // watching the launch) in addition to the diagnostic log file.
-      const onLog = (text: string) =>
-        ui.showBuildLog(`${BRAND_PREFIX} ${text}`);
       const results = await extensionInstaller.installFromConfig(
         containerId,
         config,
@@ -361,7 +362,20 @@ export async function buildAuthorityAndOpen(params: {
 }): Promise<void> {
   const tier = getTier();
   const isRemoteSsh =
-    tier.tier === ExecutionTier.RemoteSSH && tier.owner === "ui";
+    (tier.tier === ExecutionTier.RemoteSSH ||
+      tier.tier === ExecutionTier.RemoteSSHDevContainer) &&
+    tier.owner === "ui";
+  // Only chained RemoteSSHDevContainer authorities (`<scheme>+<hex>@<parent>`)
+  // have a parent after `@`; plain RemoteSSH authorities like
+  // `ssh-remote+user@host` must stay verbatim.
+  let sshAuthority = tier.remoteAuthority;
+  if (
+    tier.tier === ExecutionTier.RemoteSSHDevContainer &&
+    sshAuthority &&
+    sshAuthority.includes("@")
+  ) {
+    sshAuthority = sshAuthority.substring(sshAuthority.indexOf("@") + 1);
+  }
 
   // Reveal the output channel: the build is done and the window is about to
   // open, which is the wait where live output matters.
@@ -372,7 +386,13 @@ export async function buildAuthorityAndOpen(params: {
   let execServer: ExecServer | undefined;
   let productInfo: ProductInfo | undefined;
   if (isRemoteSsh) {
-    execServer = await getRemoteExecServer(tier.remoteAuthority);
+    const cached = getActiveExecServer();
+    if (cached) {
+      execServer = cached;
+    } else {
+      const raw = await getRemoteExecServer(sshAuthority);
+      execServer = raw ? wrapExecServer(raw) : undefined;
+    }
     productInfo = await getProductInfo(vscode.env.appRoot);
   }
 
@@ -381,11 +401,10 @@ export async function buildAuthorityAndOpen(params: {
     id: params.id,
     tier: tier.tier,
     owner: tier.owner,
-    remoteAuthority: tier.remoteAuthority,
+    remoteAuthority: sshAuthority,
     containerId: params.containerId,
     containerPort: params.containerPort,
     installPath: params.installPath,
-    connectionToken: params.connectionToken,
     workspaceFolder: params.workspaceFolder,
     workspacePath: params.workspacePath,
     dockerPath: getDockerPath(),

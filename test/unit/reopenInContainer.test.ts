@@ -256,7 +256,7 @@ describe("reopenInContainer", () => {
     await reopenInContainer(deps, ui, { workspaceFolder: "/workspace", workspaceUri: vscode.Uri.file("/workspace") });
 
     expect(launch).toHaveBeenCalled();
-    expect(deps.serverManager.ensureInstalled).toHaveBeenCalledWith("abc123", "vscode");
+    expect(deps.serverManager.ensureInstalled).toHaveBeenCalledWith("abc123", "vscode", expect.any(Function));
     expect(deps.serverManager.start).toHaveBeenCalledWith("abc123", undefined, { image: "node:18" });
     expect(ui.openWindow).toHaveBeenCalled();
   });
@@ -377,11 +377,14 @@ describe("reopenInContainer", () => {
     const promptMock = vi.fn().mockResolvedValue(false);
     ui = createMockUI({ promptCreateConfig: promptMock });
 
-    await expect(
-      reopenInContainer(deps, ui, { workspaceFolder: "/workspace", workspaceUri: vscode.Uri.file("/workspace") }),
-    ).rejects.toThrow("No devcontainer.json. User cancelled");
+    await reopenInContainer(deps, ui, {
+      workspaceFolder: "/workspace",
+      workspaceUri: vscode.Uri.file("/workspace"),
+    });
 
     expect(promptMock).toHaveBeenCalled();
+    expect(ui.showError).not.toHaveBeenCalled();
+    expect(ui.openWindow).not.toHaveBeenCalled();
   });
 
   it("throws on config parse errors", async () => {

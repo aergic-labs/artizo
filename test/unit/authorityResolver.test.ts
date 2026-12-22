@@ -32,7 +32,6 @@ vi.mock("../../src/remote/execServerBridge", () => ({
 const { mockHealRelay } = vi.hoisted(() => ({ mockHealRelay: vi.fn() }));
 vi.mock("../../src/remote/relayHeal", () => ({
   healRelay: mockHealRelay,
-  probeRelaySocket: vi.fn(),
 }));
 
 // Mock the launch sequence so the resolver test doesn't build containers.
@@ -316,6 +315,24 @@ describe("RemoteAuthorityResolver", () => {
       expect(result).toBe("first123");
     });
 
+    it("stops querying once a label matches", async () => {
+      const filters: string[] = [];
+      mockExecFile.mockImplementation(
+        (_cmd: any, args: any, ...rest: any[]) => {
+          const callback = typeof rest[0] === "function" ? rest[0] : rest[1];
+          const argv = args as string[];
+          const filterIndex = argv.indexOf("--filter");
+          if (filterIndex !== -1) filters.push(argv[filterIndex + 1]);
+          callback(null, "container123\n", "");
+          return {} as any;
+        },
+      );
+
+      const result = await resolver.findContainerByLabel("/home/user/project");
+      expect(result).toBe("container123");
+      expect(filters).toEqual(["label=artizo.local_folder=/home/user/project"]);
+    });
+
     it("looks up clone-in-volume containers by volume name", async () => {
       const filters: string[] = [];
       mockExecFile.mockImplementation(
@@ -324,8 +341,10 @@ describe("RemoteAuthorityResolver", () => {
           const argv = args as string[];
           const filterIndex = argv.indexOf("--filter");
           if (filterIndex !== -1) filters.push(argv[filterIndex + 1]);
-          const isVolume = argv[filterIndex + 1]?.includes("volume_name=");
-          callback(null, isVolume ? "volumeContainer1\n" : "", "");
+          const isSpecVolume =
+            argv[filterIndex + 1] ===
+            "label=devcontainer.volume_name=artizo-repo-abc123";
+          callback(null, isSpecVolume ? "volumeContainer1\n" : "", "");
           return {} as any;
         },
       );
@@ -338,7 +357,6 @@ describe("RemoteAuthorityResolver", () => {
       expect(filters).toContain(
         "label=devcontainer.volume_name=artizo-repo-abc123",
       );
-      // Folder labels are still queried; the volume match wins here.
       expect(result).toBe("volumeContainer1");
     });
   });
@@ -733,6 +751,50 @@ describe("RemoteAuthorityResolver", () => {
       expect(forwardCalls).toContainEqual([8080, 8080, undefined, "config", undefined]);
       expect(forwardCalls).toContainEqual([5432, 5432, undefined, "config", undefined]);
       expect(forwardCalls).toContainEqual([3000, 3000, undefined, "config", undefined]);
+    });
+
+    it("unwraps a chained SSH proxy authority in ensurePortsForAttachedWindow", async () => {
+      const payload = JSON.stringify({
+        v: 1,
+        via: "ssh-remote+abc",
+        hostWorkspacePath: "/home/ubuntu/foo",
+        workspacePath: "/workspaces/foo",
+      });
+      (vscode.env as any).remoteAuthority =
+        `${encodeAuthority("artizo-container", payload)}@ssh-remote+abc`;
+
+      const filters: string[] = [];
+      const containerData = makeContainerData({
+        Id: containerId,
+        Config: {
+          Image: "node:18",
+          Labels: {
+            "artizo.config_file": "/home/ubuntu/foo/.devcontainer/devcontainer.json",
+            "artizo.local_folder": "/home/ubuntu/foo",
+          },
+        },
+      });
+      mockExecFile.mockImplementation(
+        (_cmd: any, args: any, ...rest: any[]) => {
+          const callback = typeof rest[0] === "function" ? rest[0] : rest[1];
+          const argv = args as string[];
+          if (argv[0] === "ps") {
+            const idx = argv.indexOf("--filter");
+            if (idx !== -1) filters.push(argv[idx + 1]);
+            callback(null, `${containerId}\n`, "");
+          } else if (argv[0] === "inspect") {
+            callback(null, JSON.stringify([containerData]), "");
+          } else {
+            callback(null, "", "");
+          }
+          return {} as any;
+        },
+      );
+
+      await resolver.ensurePortsForAttachedWindow();
+
+      expect(filters).toEqual(["label=artizo.local_folder=/home/ubuntu/foo"]);
+      expect(mockPortViewRegister).toHaveBeenCalledTimes(1);
     });
 
     it("ensurePortsForAttachedWindow is a no-op without a remote authority", async () => {

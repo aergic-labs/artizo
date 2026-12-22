@@ -16,7 +16,10 @@ vi.mock("../../src/remote/execWrapperClient", () => ({
   getOrCreateExecWrapper: vi.fn(async () => ({ exec: wrapperExec })),
 }));
 
-import { createRemoteCliHost } from "../../src/remote/remoteCliHost";
+import {
+  createRemoteCliHost,
+  getOrCreateRemoteCliHost,
+} from "../../src/remote/remoteCliHost";
 import type { ExecServer } from "../../src/remote/execServerBridge";
 
 function makeExecServer() {
@@ -107,6 +110,24 @@ describe("RemoteCliHost with the exec wrapper", () => {
       env: { HOME: "/home/u" },
     });
     // Only the uname / id probes went through spawn.
+    expect(spawn).toHaveBeenCalledTimes(3);
+  });
+
+  it("evicts rejected getOrCreateRemoteCliHost promises so subsequent calls can retry", async () => {
+    const es = {
+      tcpConnect: vi.fn(),
+      env: async () => ({ env: {}, osPlatform: "linux" }),
+    } as unknown as ExecServer;
+    await expect(getOrCreateRemoteCliHost(es, "/ws")).rejects.toThrow(/missing fs\/spawn/);
+    // Second call must not reuse the rejected promise (still rejects cleanly with a fresh attempt).
+    const second = getOrCreateRemoteCliHost(es, "/ws");
+    await expect(second).rejects.toThrow(/missing fs\/spawn/);
+  });
+
+  it("caches host probes across distinct cwds on the same ExecServer", async () => {
+    const { es, spawn } = makeExecServer();
+    await getOrCreateRemoteCliHost(es, "/ws1");
+    await getOrCreateRemoteCliHost(es, "/ws2");
     expect(spawn).toHaveBeenCalledTimes(3);
   });
 });

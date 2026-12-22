@@ -35,6 +35,7 @@ import type { ExecServer } from "../../src/remote/execServerBridge";
 interface FakeExecServer extends ExecServer {
   files: Map<string, string>;
   spawnCalls: Array<{ cmd: string; args: string[] }>;
+  killCalls: Array<string[]>;
 }
 
 const TEST_UID = 1000;
@@ -44,10 +45,13 @@ function makeFakeExecServer(opts: {
   uid?: number;
   dirOk?: boolean;
   metaOk?: boolean;
+  spawnExitStatus?: number;
+  spawnStderr?: string;
   onSpawn?: (cmd: string, args: string[], files: Map<string, string>) => void;
 } = {}): FakeExecServer {
   const files = new Map<string, string>();
   const spawnCalls: Array<{ cmd: string; args: string[] }> = [];
+  const killCalls: Array<string[]> = [];
   const uid = opts.uid ?? TEST_UID;
   const dirOk = opts.dirOk ?? true;
   const metaOk = opts.metaOk ?? true;
@@ -65,6 +69,7 @@ function makeFakeExecServer(opts: {
   const server: FakeExecServer = {
     files,
     spawnCalls,
+    killCalls,
     tcpConnect: vi.fn(async () => {
       if (opts.live) {
         return {
@@ -115,7 +120,13 @@ function makeFakeExecServer(opts: {
       rm: vi.fn(async (p: string) => {
         files.delete(p);
       }),
-      rename: vi.fn(async () => {}),
+      rename: vi.fn(async (from: string, to: string) => {
+        const v = files.get(from);
+        if (v !== undefined) {
+          files.set(to, v);
+          files.delete(from);
+        }
+      }),
       readdir: vi.fn(async () => []),
     },
     spawn: vi.fn(async (cmd: string, args: string[]) => {
@@ -137,13 +148,27 @@ function makeFakeExecServer(opts: {
           return makeStreamResult("", 1);
         }
       }
+      if (cmd === "kill") {
+        killCalls.push(args);
+        return makeStreamResult("", 0);
+      }
       spawnCalls.push({ cmd, args });
       opts.onSpawn?.(cmd, args, files);
       return {
         stdin: { write: vi.fn(), end: vi.fn() },
         stdout: { onDidReceiveMessage: vi.fn(), onEnd: Promise.resolve() },
-        stderr: { onDidReceiveMessage: vi.fn(), onEnd: Promise.resolve() },
-        onExit: new Promise<{ status: number }>(() => {}),
+        stderr: {
+          onDidReceiveMessage: (cb: (d: Uint8Array) => void) => {
+            if (opts.spawnStderr) {
+              cb(new Uint8Array(Buffer.from(opts.spawnStderr, "utf-8")));
+            }
+          },
+          onEnd: Promise.resolve(),
+        },
+        onExit:
+          opts.spawnExitStatus !== undefined
+            ? Promise.resolve({ status: opts.spawnExitStatus })
+            : new Promise<{ status: number }>(() => {}),
       };
     }),
   };
@@ -265,24 +290,72 @@ describe("containerProxy", () => {
 
       const result = await start(execServer, identity);
 
+      // Dead relay: do not kill a potentially recycled PID, still remove stale files.
+      expect(execServer.killCalls).toEqual([]);
       expect(metaExistedAtSpawn).toBe(false);
       expect(pidExistedAtSpawn).toBe(false);
       expect(result.port).toBe(44444);
     });
 
-    it("reuses a live relay when the daemon hash matches", async () => {
+    it("surfaces launcher stderr when the relay exits non-zero", async () => {
+      const identity = makeIdentity("/workspaces/stderr-test");
+      const execServer = makeFakeExecServer({
+        spawnExitStatus: 1,
+        spawnStderr: "[relay] launcher spawn failed: EACCES\n",
+      });
+
+      await expect(start(execServer, identity)).rejects.toThrow(
+        /exited with status 1: \[relay\] launcher spawn failed: EACCES/,
+      );
+    });
+
+    it("reuses a live relay when the daemon hash and container match", async () => {
       const identity = makeIdentity("/workspaces/live");
       const metaFile = stableMetaPath(identity, TEST_UID);
       const execServer = makeFakeExecServer({ live: true });
       execServer.files.set(
         metaFile,
-        JSON.stringify({ daemonHash, port: 5555 }),
+        JSON.stringify({
+          daemonHash,
+          port: 5555,
+          containerId: "abc123",
+          containerPort: 38517,
+        }),
       );
 
       const result = await start(execServer, identity);
 
       expect(execServer.spawnCalls).toHaveLength(0);
       expect(result.port).toBe(5555);
+    });
+
+    it("replaces a live relay left over from another container", async () => {
+      const identity = makeIdentity("/workspaces/rebuilt");
+      const metaFile = stableMetaPath(identity, TEST_UID);
+      const pidFile = stablePidPath(identity, TEST_UID);
+      const execServer = makeFakeExecServer({
+        live: true,
+        onSpawn: (_cmd, _args, files) => {
+          files.set(metaFile, JSON.stringify({ port: 7777, daemonHash }));
+        },
+      });
+      // Same daemon, still answering, but pointed at the previous container.
+      execServer.files.set(
+        metaFile,
+        JSON.stringify({
+          daemonHash,
+          port: 5555,
+          containerId: "older",
+          containerPort: 38517,
+        }),
+      );
+      execServer.files.set(pidFile, "999999996");
+
+      const result = await start(execServer, identity);
+
+      expect(execServer.killCalls).toEqual([["-TERM", "999999996"]]);
+      expect(execServer.spawnCalls).toHaveLength(1);
+      expect(result.port).toBe(7777);
     });
 
     it("replaces a live relay when the daemon hash differs", async () => {

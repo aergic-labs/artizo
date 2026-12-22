@@ -57,7 +57,8 @@ class ExecServerProcess implements DockerProcess {
     this.stdin = new Writable({
       write: (chunk, _enc, cb) => {
         try {
-          spawned.stdin.write(new Uint8Array(chunk));
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          spawned.stdin.write(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
           cb();
         } catch (err) {
           cb(err as Error);
@@ -74,18 +75,34 @@ class ExecServerProcess implements DockerProcess {
     });
     this.stdout = new PassThrough();
     this.stderr = new PassThrough();
-    spawned.stdout.onDidReceiveMessage((d) => this.stdout.write(Buffer.from(d)));
-    spawned.stderr.onDidReceiveMessage((d) => this.stderr.write(Buffer.from(d)));
-    void spawned.stdout.onEnd.then(() => this.stdout.end());
-    void spawned.stderr.onEnd.then(() => this.stderr.end());
-    void spawned.onExit
-      .then((e) => {
-        this.stdout.end();
-        this.stderr.end();
+    spawned.stdout.onDidReceiveMessage((d) => {
+      if (!this.stdout.writableEnded) {
+        this.stdout.write(Buffer.from(d.buffer, d.byteOffset, d.byteLength));
+      }
+    });
+    spawned.stderr.onDidReceiveMessage((d) => {
+      if (!this.stderr.writableEnded) {
+        this.stderr.write(Buffer.from(d.buffer, d.byteOffset, d.byteLength));
+      }
+    });
+    const outEnd = spawned.stdout.onEnd.catch(() => {});
+    const errEnd = spawned.stderr.onEnd.catch(() => {});
+    void outEnd.then(() => {
+      if (!this.stdout.writableEnded) this.stdout.end();
+    });
+    void errEnd.then(() => {
+      if (!this.stderr.writableEnded) this.stderr.end();
+    });
+    void Promise.all([spawned.onExit, outEnd, errEnd])
+      .then(([e]) => {
+        if (!this.stdout.writableEnded) this.stdout.end();
+        if (!this.stderr.writableEnded) this.stderr.end();
         this.emitter.emit("exit", e.status, null);
         this.emitter.emit("close", e.status, null);
       })
       .catch((err: unknown) => {
+        this.stdout.destroy();
+        this.stderr.destroy();
         this.emitter.emit(
           "error",
           err instanceof Error ? err : new Error(String(err)),
@@ -366,7 +383,10 @@ export async function dockerSpawn(
 ): Promise<DockerProcess> {
   assertRemoteDocker();
   const execServer = getActiveExecServer();
-  if (execServer?.spawn) {
+  if (execServer) {
+    if (!execServer.spawn) {
+      throw new Error("Remote ExecServer does not support spawn");
+    }
     const spawned = await execServer.spawn(
       dockerPath ?? getDockerPath(),
       args,
@@ -386,7 +406,10 @@ export async function execFilePromise(
   // Remote tier: run on the SSH host through the ExecServer. Local tier falls
   // through to execFile.
   const execServer = getActiveExecServer();
-  if (execServer?.spawn) {
+  if (execServer) {
+    if (!execServer.spawn) {
+      throw new Error("Remote ExecServer does not support spawn");
+    }
     return execViaExecServer(execServer, command, args, options?.cwd);
   }
   return new Promise((resolve) => {
@@ -431,7 +454,11 @@ async function execViaExecServer(
     const errChunks: Uint8Array[] = [];
     spawned.stdout.onDidReceiveMessage((d) => outChunks.push(d));
     spawned.stderr.onDidReceiveMessage((d) => errChunks.push(d));
-    const exit = await spawned.onExit;
+    const [exit] = await Promise.all([
+      spawned.onExit,
+      spawned.stdout.onEnd.catch(() => {}),
+      spawned.stderr.onEnd.catch(() => {}),
+    ]);
     return {
       exitCode: exit.status,
       stdout: Buffer.concat(outChunks).toString("utf-8"),

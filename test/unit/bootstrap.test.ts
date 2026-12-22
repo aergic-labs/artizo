@@ -42,9 +42,13 @@ function testTarball(): Buffer {
 
 function makeChild() {
   const c = new EventEmitter() as any;
-  c.stdin = { write: vi.fn(), end: vi.fn() };
+  const stdin = new EventEmitter() as any;
+  stdin.write = vi.fn();
+  stdin.end = vi.fn();
+  c.stdin = stdin;
   c.stdout = new EventEmitter();
   c.stderr = new EventEmitter();
+  c.kill = vi.fn(() => true);
   return c;
 }
 
@@ -190,6 +194,55 @@ describe("ContainerBootstrap methods", () => {
     expect(c.stdin.write).toHaveBeenCalledWith(Buffer.from(`${b64}\n`));
     expect(c.stdin.write).toHaveBeenCalledWith(Buffer.from("\n"));
     expect(c.stdin.write).toHaveBeenCalledWith(tgz);
+  });
+
+  it("bootstrapBusybox rejects when the transport dies", async () => {
+    const s = vi.fn(),
+      c = makeChild();
+    s.mockReturnValue(c);
+    const p = boot(s).bootstrapBusybox("c1", "x64");
+    await flush();
+    c.emit("error", new Error("connection closed before exit frame"));
+    await expect(p).rejects.toThrow(/connection closed before exit frame/);
+  });
+
+  it("runSetup rejects when the transport dies mid-stream", async () => {
+    const s = vi.fn(),
+      c = makeChild();
+    s.mockReturnValue(c);
+    const f = vi.fn((_url: string, cb: Function) => {
+      const r: any = new EventEmitter();
+      r.statusCode = 200;
+      r.headers = {};
+      cb(r);
+      r.emit("data", testTarball());
+      r.emit("end");
+      return { on: vi.fn() };
+    });
+    const p = boot(s, f).runSetup("c1", "https://x", "/tmp/.kiro");
+    await flush();
+    // setup.sh hangs waiting for stdin, then the ssh transport drops.
+    c.emit("error", new Error("connection closed before exit frame"));
+    await expect(p).rejects.toThrow(/connection closed before exit frame/);
+  });
+
+  it("runSetup rejects when stdin errors", async () => {
+    const s = vi.fn(),
+      c = makeChild();
+    s.mockReturnValue(c);
+    const f = vi.fn((_url: string, cb: Function) => {
+      const r: any = new EventEmitter();
+      r.statusCode = 200;
+      r.headers = {};
+      cb(r);
+      r.emit("data", testTarball());
+      r.emit("end");
+      return { on: vi.fn() };
+    });
+    const p = boot(s, f).runSetup("c1", "https://x", "/tmp/.kiro");
+    await flush();
+    c.stdin.emit("error", new Error("write EPIPE"));
+    await expect(p).rejects.toThrow(/write EPIPE/);
   });
 
   it("runSetup throws on non-zero exit", async () => {

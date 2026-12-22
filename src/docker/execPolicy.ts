@@ -36,6 +36,7 @@ export function configureRuntimeKind(kind: RuntimeKind): void {
 }
 
 export function isWslcRuntime(): boolean {
+  if (getActiveExecServer()) return false;
   return _runtimeKind === "wslc";
 }
 
@@ -55,7 +56,7 @@ export function isLegacyBuilderEnabled(): boolean {
  * JSON object per line; parseContainerList/JSON.parse handle either.
  */
 export function listJsonFormat(): string {
-  return _runtimeKind === "wslc" ? "json" : "{{json .}}";
+  return isWslcRuntime() ? "json" : "{{json .}}";
 }
 
 /** Active runtime binary path. Reads live so setting changes take effect

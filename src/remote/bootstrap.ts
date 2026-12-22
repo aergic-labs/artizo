@@ -16,6 +16,7 @@ import { getLogger } from "../utils/logger";
 import {
   dockerSpawn as realDockerSpawn,
   childPipes,
+  type DockerProcess,
 } from "../utils/dockerUtils";
 import { getDockerPath } from "../docker/execPolicy.js";
 import { createTar } from "../utils/tar";
@@ -27,6 +28,25 @@ const ARTIZO_BIN = "/tmp/.artizo/bin";
 const DOWNLOAD_TIMEOUT_MS = 60_000;
 /** Max HTTP redirects to follow when downloading the server. */
 const MAX_DOWNLOAD_REDIRECTS = 5;
+
+/**
+ * Resolve with the command's exit code, reject when the stream dies.
+ *
+ * A remote child only emits `close` when its exit arrives. When the transport
+ * drops mid-stream the only signal is `error` (on the process or on stdin),
+ * so waiting for `close` alone hangs forever with the progress notification
+ * stuck on screen.
+ */
+function waitForExit(
+  child: DockerProcess,
+  stdin: NonNullable<DockerProcess["stdin"]>,
+): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    child.on("close", (code) => resolve(code ?? 0));
+    child.on("error", reject);
+    stdin.on("error", reject);
+  });
+}
 
 // Public API
 /** Parse HOME=... line from setup script stdout. */
@@ -91,12 +111,13 @@ export class ContainerBootstrap {
     let stderr = "";
     pipes.stderr.on("data", (c: Buffer) => (stderr += c.toString()));
 
+    const exit = waitForExit(child, pipes.stdin);
+    // A sync write failure throws past the await; keep the rejection handled.
+    void exit.catch(() => undefined);
     pipes.stdin.write(busyboxBuf);
     pipes.stdin.end();
 
-    const exitCode = await new Promise<number>((resolve) => {
-      child.on("close", (code) => resolve(code ?? 0));
-    });
+    const exitCode = await exit;
 
     if (exitCode !== 0) {
       throw new Error(
@@ -129,12 +150,12 @@ export class ContainerBootstrap {
     let stderr = "";
     pipes.stderr.on("data", (c: Buffer) => (stderr += c.toString()));
 
+    const exit = waitForExit(child, pipes.stdin);
+    void exit.catch(() => undefined);
     pipes.stdin.write(tarBuf);
     pipes.stdin.end();
 
-    const exitCode = await new Promise<number>((resolve) => {
-      child.on("close", (code) => resolve(code ?? 0));
-    });
+    const exitCode = await exit;
 
     if (exitCode !== 0) {
       throw new Error(`Failed to deploy tools (exit ${exitCode}): ${stderr}`);
@@ -148,7 +169,12 @@ export class ContainerBootstrap {
     authFiles: Array<{ path: string; content: string }> = [],
     serverBuffer?: Buffer,
     user?: string,
+    onLog?: (text: string) => void,
   ): Promise<BootstrapResult> {
+    const log = (msg: string) => {
+      getLogger().info(msg);
+      onLog?.(msg);
+    };
     const args = ["exec", "-i"];
     if (user) args.push("-u", user);
     args.push("-e", `ARTIZO_SERVER_ROOT=${installPath}`);
@@ -170,19 +196,45 @@ export class ContainerBootstrap {
     pipes.stdout.on("data", (c: Buffer) => (stdout += c.toString()));
     pipes.stderr.on("data", (c: Buffer) => (stderr += c.toString()));
 
-    const exitCodePromise = new Promise<number>((resolve) => {
-      child.on("close", (code) => resolve(code ?? 0));
-    });
+    const exit = waitForExit(child, pipes.stdin);
+    // Any failure below leaves `exit` unawaited; keep its rejection handled.
+    void exit.catch(() => undefined);
 
-    // Use pre-downloaded buffer if provided, otherwise download here.
-    getLogger().debug(`[install] ${serverBuffer ? "using pre-downloaded" : "downloading"} server...`);
-    const serverBuf = serverBuffer ?? await this.downloadServer(serverUrl);
-
-    // Nothing in the tarball may be a link or resolve outside the install
-    // dir once it is extracted (links are created as-is and later entries
-    // write through them).
     try {
-      validateServerTarball(serverBuf);
+      // Use pre-downloaded buffer if provided, otherwise download here.
+      getLogger().debug(`[install] ${serverBuffer ? "using pre-downloaded" : "downloading"} server...`);
+      const serverBuf = serverBuffer ?? await this.downloadServer(serverUrl);
+      const sizeMb = (serverBuf.length / 1048576).toFixed(1);
+
+      // Nothing in the tarball may be a link or resolve outside the install
+      // dir once it is extracted (links are created as-is and later entries
+      // write through them).
+      //
+      // Log each phase: gunzip + walk of a 90MB tarball and the upload behind
+      // it take tens of seconds, and the progress notification stays on one
+      // message for the whole install, so silence here looks like a hang.
+      log(`[install] validating tarball (${sizeMb}MB)...`);
+      const validateStart = Date.now();
+      await validateServerTarball(serverBuf);
+      log(`[install] validated in ${Date.now() - validateStart}ms`);
+
+      log(
+        `[install] streaming server reh tar file to container and extracting...`,
+      );
+      // Auth files go first: for each, a relative-path line followed by a
+      // base64-content line. A blank line terminates the auth section so
+      // setup.sh knows to pipe the remaining stdin (the tarball) into gzip.
+      for (const f of authFiles) {
+        pipes.stdin.write(Buffer.from(`${f.path}\n`));
+        pipes.stdin.write(
+          Buffer.from(`${Buffer.from(f.content, "utf-8").toString("base64")}\n`),
+        );
+      }
+      if (authFiles.length > 0) {
+        pipes.stdin.write(Buffer.from("\n"));
+      }
+      pipes.stdin.write(serverBuf);
+      pipes.stdin.end();
     } catch (err) {
       try {
         child.kill();
@@ -192,23 +244,7 @@ export class ContainerBootstrap {
       throw err;
     }
 
-    getLogger().debug(`[install] streaming tarball to setup.sh...`);
-    // Auth files go first: for each, a relative-path line followed by a
-    // base64-content line. A blank line terminates the auth section so
-    // setup.sh knows to pipe the remaining stdin (the tarball) into gzip.
-    for (const f of authFiles) {
-      pipes.stdin.write(Buffer.from(`${f.path}\n`));
-      pipes.stdin.write(
-        Buffer.from(`${Buffer.from(f.content, "utf-8").toString("base64")}\n`),
-      );
-    }
-    if (authFiles.length > 0) {
-      pipes.stdin.write(Buffer.from("\n"));
-    }
-    pipes.stdin.write(serverBuf);
-    pipes.stdin.end();
-
-    const exitCode = await exitCodePromise;
+    const exitCode = await exit;
 
     if (exitCode !== 0) {
       throw new Error(`Setup script failed (exit ${exitCode}): ${stderr}`);

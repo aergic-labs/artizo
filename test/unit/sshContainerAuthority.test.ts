@@ -79,7 +79,6 @@ describe("buildContainerAuthority — local tier", () => {
       containerId: "abc",
       containerPort: 1234,
       installPath: "/tmp/server",
-      connectionToken: "t",
       workspaceFolder: "/home/me/proj",
       workspacePath: "/workspaces/proj",
       dockerPath: "docker",
@@ -111,7 +110,6 @@ describe("buildContainerAuthority — devcontainer over SSH", () => {
       containerId: "container123",
       containerPort: 38517,
       installPath: "/tmp/.kiro-server",
-      connectionToken: "token",
       ui: makeUI(),
       execServer: makeExecServer(),
       productInfo: PRODUCT,
@@ -127,6 +125,38 @@ describe("buildContainerAuthority — devcontainer over SSH", () => {
     expect(mockStartRelayDaemon).toHaveBeenCalledTimes(1);
   });
 
+  it("includes containerId in identity and payload for attached-container so two attached containers do not collide", async () => {
+    const authority = await buildContainerAuthority({
+      ...base,
+      scheme: "attached-container",
+      workspaceFolder: "/",
+      workspacePath: "/",
+      containerId: "container999",
+      containerPort: 38517,
+      installPath: "/tmp/.kiro-server",
+      ui: makeUI(),
+      execServer: makeExecServer(),
+      productInfo: PRODUCT,
+    });
+
+    expect(decodePayload(authority)).toEqual({
+      v: 1,
+      via: PARENT,
+      hostWorkspacePath: "/",
+      workspacePath: "/",
+      containerId: "container999",
+    });
+    expect(mockStartRelayDaemon).toHaveBeenCalledWith(
+      expect.objectContaining({
+        identity: {
+          hostWorkspacePath: "/",
+          workspacePath: "/",
+          containerId: "container999",
+        },
+      }),
+    );
+  });
+
   it("throws when the window has no SSH authority", async () => {
     await expect(
       buildContainerAuthority({
@@ -135,7 +165,6 @@ describe("buildContainerAuthority — devcontainer over SSH", () => {
         containerId: "abc",
         containerPort: 1,
         installPath: "/tmp/server",
-        connectionToken: undefined,
         ui: makeUI(),
         execServer: makeExecServer(),
         productInfo: PRODUCT,
@@ -150,7 +179,6 @@ describe("buildContainerAuthority — devcontainer over SSH", () => {
         containerId: "abc",
         containerPort: 1,
         installPath: "/tmp/server",
-        connectionToken: undefined,
         ui: makeUI(),
       }),
     ).rejects.toThrow(/requires an ExecServer/i);
@@ -160,7 +188,6 @@ describe("buildContainerAuthority — devcontainer over SSH", () => {
     await expect(
       buildContainerAuthority({
         ...base,
-        connectionToken: undefined,
         ui: makeUI(),
         execServer: makeExecServer(),
         productInfo: PRODUCT,

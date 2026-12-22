@@ -61,10 +61,69 @@ type exitInfo struct {
 }
 
 type process struct {
-	cmd  *exec.Cmd
-	in   io.WriteCloser
-	mu   sync.Mutex
-	done bool
+	cmd      *exec.Cmd
+	in       io.WriteCloser
+	mu       sync.Mutex
+	cond     *sync.Cond
+	inQueue  [][]byte
+	inClosed bool
+	done     bool
+}
+
+func newProcess(cmd *exec.Cmd, in io.WriteCloser) *process {
+	p := &process{cmd: cmd, in: in}
+	p.cond = sync.NewCond(&p.mu)
+	go p.writeStdinLoop()
+	return p
+}
+
+func (p *process) enqueueStdin(data []byte) {
+	p.mu.Lock()
+	if !p.done && !p.inClosed {
+		p.inQueue = append(p.inQueue, data)
+		p.cond.Signal()
+	}
+	p.mu.Unlock()
+}
+
+func (p *process) closeStdin() {
+	p.mu.Lock()
+	if !p.inClosed {
+		p.inClosed = true
+		p.cond.Signal()
+	}
+	p.mu.Unlock()
+}
+
+func (p *process) markDone() {
+	p.mu.Lock()
+	p.done = true
+	p.cond.Signal()
+	p.mu.Unlock()
+}
+
+// Drain stdin off the main frame-reader goroutine so a child that stops
+// reading cannot stall other frames or deadlock p.mu.
+func (p *process) writeStdinLoop() {
+	for {
+		p.mu.Lock()
+		for len(p.inQueue) == 0 && !p.inClosed && !p.done {
+			p.cond.Wait()
+		}
+		if len(p.inQueue) > 0 {
+			chunk := p.inQueue[0]
+			p.inQueue = p.inQueue[1:]
+			p.mu.Unlock()
+			if _, err := p.in.Write(chunk); err != nil {
+				_ = p.in.Close()
+				return
+			}
+			continue
+		}
+		p.mu.Unlock()
+		_ = p.in.Close()
+		return
+	}
 }
 
 // terminate asks the process to stop, then kills it if it hasn't exited
@@ -131,6 +190,7 @@ func writeFrame(w io.Writer, typ byte, id uint32, payload []byte) {
 }
 
 func main() {
+	defer terminateAll()
 	out := os.Stdout
 	in := bufio.NewReaderSize(os.Stdin, 64*1024)
 	for {
@@ -154,19 +214,11 @@ func main() {
 			handleExec(out, id, payload)
 		case frameStdin:
 			if p := lookup(id); p != nil {
-				p.mu.Lock()
-				if !p.done {
-					_, _ = p.in.Write(payload)
-				}
-				p.mu.Unlock()
+				p.enqueueStdin(payload)
 			}
 		case frameStdinEnd:
 			if p := lookup(id); p != nil {
-				p.mu.Lock()
-				if !p.done {
-					_ = p.in.Close()
-				}
-				p.mu.Unlock()
+				p.closeStdin()
 			}
 		case frameTerminate:
 			if p := lookup(id); p != nil {
@@ -179,6 +231,18 @@ func main() {
 		case frameShutdown:
 			return
 		}
+	}
+}
+
+func terminateAll() {
+	procMu.Lock()
+	list := make([]*process, 0, len(procs))
+	for _, p := range procs {
+		list = append(list, p)
+	}
+	procMu.Unlock()
+	for _, p := range list {
+		p.terminate()
 	}
 }
 
@@ -245,14 +309,25 @@ func handleExec(out io.Writer, id uint32, payload []byte) {
 		return
 	}
 
-	p := &process{cmd: cmd, in: stdin}
+	p := newProcess(cmd, stdin)
 	procMu.Lock()
 	procs[id] = p
 	procMu.Unlock()
 
-	go pump(stdout, out, frameStdout, id)
-	go pump(stderr, out, frameStderr, id)
+	var wg sync.WaitGroup
+	wg.Add(2)
 	go func() {
+		defer wg.Done()
+		pump(stdout, out, frameStdout, id)
+	}()
+	go func() {
+		defer wg.Done()
+		pump(stderr, out, frameStderr, id)
+	}()
+	go func() {
+		// Drain stdout/stderr before Wait so os/exec does not close pipes
+		// mid-read and frameExit never beats trailing output frames.
+		wg.Wait()
 		err := cmd.Wait()
 		info := exitInfo{}
 		if err != nil {
@@ -272,9 +347,10 @@ func handleExec(out io.Writer, id uint32, payload []byte) {
 			code := 0
 			info.Code = &code
 		}
-		p.mu.Lock()
-		p.done = true
-		p.mu.Unlock()
+		p.markDone()
+		procMu.Lock()
+		delete(procs, id)
+		procMu.Unlock()
 		body, _ := json.Marshal(info)
 		writeFrame(out, frameExit, id, body)
 	}()

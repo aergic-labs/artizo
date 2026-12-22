@@ -26,7 +26,7 @@
  */
 
 import * as path from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { getLogger } from "../utils/logger";
 import type { ExecServer } from "./execServerBridge";
 import { isUnsupportedExecServerError } from "./execServerErrors";
@@ -43,6 +43,8 @@ import { isUnsupportedExecServerError } from "./execServerErrors";
 export interface StableWorkspaceIdentity {
   hostWorkspacePath: string;
   workspacePath: string;
+  /** Set for attached-container so two attached containers with "/" workspace do not collide. */
+  containerId?: string;
 }
 
 /**
@@ -53,6 +55,13 @@ export interface StableWorkspaceIdentity {
 export function canonicalIdentityJSON(
   identity: StableWorkspaceIdentity,
 ): string {
+  if (identity.containerId) {
+    return JSON.stringify({
+      hostWorkspacePath: identity.hostWorkspacePath,
+      workspacePath: identity.workspacePath,
+      containerId: identity.containerId,
+    });
+  }
   return JSON.stringify({
     hostWorkspacePath: identity.hostWorkspacePath,
     workspacePath: identity.workspacePath,
@@ -132,7 +141,8 @@ export async function remoteUid(
     if (r.status !== 0) return undefined;
     const uid = parseInt(r.stdout.trim(), 10);
     return Number.isInteger(uid) && uid >= 0 ? uid : undefined;
-  } catch {
+  } catch (err) {
+    if (isUnsupportedExecServerError(err)) throw err;
     return undefined;
   }
 }
@@ -269,21 +279,43 @@ export async function startRelayDaemon(params: {
     .digest("hex")
     .slice(0, 16);
 
-  // Reuse a live relay only when it runs the current daemon. A relay from an
-  // older build would keep serving stale code after an extension update.
+  // Reuse a live relay only when it runs the current daemon and points at the
+  // current container. An older build would keep serving stale code after an
+  // extension update, and a relay left behind by a rebuilt container would
+  // exec into a container that no longer exists.
   const existing = await readRelayMeta(execServer, metaFile);
-  if (
+  const existingMatches =
     existing?.daemonHash === daemonHash &&
+    existing.containerId === containerId &&
+    existing.containerPort === containerPort &&
     typeof existing.port === "number" &&
-    existing.port > 0 &&
-    (await isRelayLive(execServer, existing.port))
-  ) {
+    existing.port > 0;
+  let existingLive = false;
+  if (typeof existing?.port === "number" && existing.port > 0) {
+    if (existingMatches) {
+      existingLive = await isRelayLive(execServer, existing.port);
+    } else {
+      // Only probe a mismatched relay when its pidFile still exists; a relay
+      // that exited cleanly on idle timeout already unlinked pidFile.
+      let hasPidFile = false;
+      try {
+        await remoteFs.stat(pidFile);
+        hasPidFile = true;
+      } catch {
+        /* missing */
+      }
+      if (hasPidFile) {
+        existingLive = await isRelayLive(execServer, existing.port);
+      }
+    }
+  }
+  if (existingMatches && existingLive && typeof existing?.port === "number") {
     log.info(`[relay] reusing live daemon on 127.0.0.1:${existing.port}`);
     return { port: existing.port, metaFile, pidFile };
   }
   if (existing) {
     log.info(
-      `[relay] replacing stale daemon (meta=${existing.daemonHash ?? "none"} current=${daemonHash})`,
+      `[relay] replacing stale daemon (meta=${existing.daemonHash ?? "none"} current=${daemonHash}, container=${existing.containerId ?? "none"}:${existing.containerPort ?? "?"} -> ${containerId}:${containerPort})`,
     );
   }
 
@@ -293,14 +325,27 @@ export async function startRelayDaemon(params: {
     await ensureRemoteRelayDir(execServer, path.posix.dirname(scriptPath));
   }
 
+  // Only SIGTERM when the old relay is actually listening; sending kill to a
+  // stale pidFile after a crash risks hitting a recycled PID.
+  if (existingLive) {
+    await stopOldRelay(execServer, pidFile);
+  }
   await rmQuiet(remoteFs, metaFile);
   await rmQuiet(remoteFs, pidFile);
-  await rmQuiet(remoteFs, scriptPath);
 
-  const writer = await remoteFs.write(scriptPath);
-  writer.stream.write(new Uint8Array(daemonSource));
-  writer.stream.end();
-  await writer.done;
+  // Stage to a sibling temp file and rename so concurrent opens across
+  // workspaces never see a missing or half-written relay.cjs.
+  const tmpScript = `${scriptPath}.tmp.${randomBytes(4).toString("hex")}`;
+  try {
+    const writer = await remoteFs.write(tmpScript);
+    writer.stream.write(new Uint8Array(daemonSource));
+    writer.stream.end();
+    await writer.done;
+    await remoteFs.rename(tmpScript, scriptPath);
+  } catch (err) {
+    await rmQuiet(remoteFs, tmpScript);
+    throw err;
+  }
   log.info(`[relay] wrote relay daemon to ${scriptPath}`);
 
   const config = {
@@ -323,10 +368,11 @@ export async function startRelayDaemon(params: {
     scriptPath,
     JSON.stringify(config),
   ]);
-  // Drain the streams so the transport doesn't buffer them. The relay logs to
-  // its own file, so these are normally empty.
+  // Drain stdout and capture stderr so launcher errors surface instead of
+  // disappearing behind a bare exit code or timeout.
   spawned.stdout.onDidReceiveMessage(() => {});
-  spawned.stderr.onDidReceiveMessage(() => {});
+  const stderrChunks: Uint8Array[] = [];
+  spawned.stderr.onDidReceiveMessage((d) => stderrChunks.push(d));
   let exitStatus: number | undefined;
   void spawned.onExit
     .then((e) => {
@@ -339,6 +385,7 @@ export async function startRelayDaemon(params: {
     metaFile,
     timeoutMs,
     () => exitStatus,
+    () => Buffer.concat(stderrChunks).toString("utf-8").trim(),
   );
   log.info(`[relay] daemon listening on 127.0.0.1:${port}`);
   return { port, metaFile, pidFile };
@@ -374,7 +421,8 @@ export async function readRelayMeta(
     const r = await execCapture(execServer, "sh", ["-c", check]);
     if (r.status !== 0 || !r.stdout.trim()) return undefined;
     return JSON.parse(r.stdout) as RelayMeta;
-  } catch {
+  } catch (err) {
+    if (isUnsupportedExecServerError(err)) throw err;
     return undefined;
   }
 }
@@ -383,22 +431,72 @@ export async function readRelayMeta(
 export async function isRelayLive(
   execServer: ExecServer,
   port: number,
+  timeoutMs = 2_000,
 ): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  const connectPromise = execServer.tcpConnect("127.0.0.1", port);
   try {
-    const { stream, done } = await execServer.tcpConnect("127.0.0.1", port);
+    const conn = await Promise.race([
+      connectPromise,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          resolve(undefined);
+        }, timeoutMs);
+      }),
+    ]);
+    if (!conn) {
+      // Silence late resolution/rejection if the underlying tcpConnect settles
+      // after the loopback probe timed out.
+      void connectPromise
+        .then(({ stream, done }) => {
+          try {
+            stream.end();
+          } catch {
+            /* best effort */
+          }
+          void done.catch(() => {});
+        })
+        .catch(() => {});
+      return false;
+    }
     try {
-      stream.end();
+      conn.stream.end();
     } catch {
       /* best effort */
     }
-    void done.catch(() => {});
+    void conn.done.catch(() => {});
     return true;
   } catch (err) {
     // A partial exec server (e.g. Kiro's SageMaker-derived one) rejects
     // tcpConnect outright. That is not "relay is down"; surface it so the
     // resolver reports the real cause instead of silently failing.
-    if (isUnsupportedExecServerError(err)) throw err;
+    if (!timedOut && isUnsupportedExecServerError(err)) throw err;
     return false;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/** Best-effort SIGTERM to a previous relay recorded in `pidFile`. */
+async function stopOldRelay(
+  execServer: ExecServer,
+  pidFile: string,
+): Promise<void> {
+  const remoteFs = execServer.fs;
+  if (!remoteFs) return;
+  try {
+    const stream = await remoteFs.read(pidFile);
+    const chunks: Uint8Array[] = [];
+    stream.onDidReceiveMessage((d) => chunks.push(d));
+    await stream.onEnd;
+    const pid = Buffer.concat(chunks).toString("utf-8").trim();
+    if (/^\d+$/.test(pid) && Number(pid) > 1) {
+      await execCapture(execServer, "kill", ["-TERM", pid]);
+    }
+  } catch {
+    /* missing or already dead */
   }
 }
 
@@ -422,12 +520,18 @@ async function waitForRelayPort(
   metaFile: string,
   timeoutMs: number,
   getExitStatus: () => number | undefined,
+  getStderr: () => string,
 ): Promise<number> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const status = getExitStatus();
     if (status !== undefined && status !== 0) {
-      throw new Error(`Relay daemon exited with status ${status}`);
+      const stderr = getStderr();
+      throw new Error(
+        stderr
+          ? `Relay daemon exited with status ${status}: ${stderr}`
+          : `Relay daemon exited with status ${status}`,
+      );
     }
     const meta = await readRelayMeta(execServer, metaFile);
     if (meta && typeof meta.port === "number" && meta.port > 0) {
@@ -435,8 +539,11 @@ async function waitForRelayPort(
     }
     await new Promise((r) => setTimeout(r, 100));
   }
+  const stderr = getStderr();
   throw new Error(
-    `Relay daemon did not write a port to ${metaFile} within ${timeoutMs}ms`,
+    stderr
+      ? `Relay daemon did not write a port to ${metaFile} within ${timeoutMs}ms: ${stderr}`
+      : `Relay daemon did not write a port to ${metaFile} within ${timeoutMs}ms`,
   );
 }
 

@@ -142,6 +142,15 @@ export class PortForwarder implements IPortForwarder {
 
     await this.listenOnPort(server, resolvedLocalPort);
 
+    if (this.disposed || this.forwards.has(key)) {
+      server.close();
+      if (this.disposed) {
+        throw new Error('PortForwarder has been disposed');
+      }
+      const target = host ? `${host}:${containerPort}` : `Port ${containerPort}`;
+      throw new Error(`${target} is already forwarded`);
+    }
+
     const forwardedPort: ForwardedPort = {
       containerPort,
       ...(host ? { containerHost: host } : {}),
@@ -260,6 +269,15 @@ export class PortForwarder implements IPortForwarder {
     const containerPort = forward.port.containerPort;
     const containerHost = forward.port.containerHost;
 
+    // Track early socket close while async dockerSpawn is in flight so a
+    // client disconnecting mid-spawn does not leak the remote docker exec.
+    let socketClosed = false;
+    const onEarlyClose = () => {
+      socketClosed = true;
+    };
+    socket.on('close', onEarlyClose);
+    socket.on('error', onEarlyClose);
+
     // Use the bundled node (same one the server control channel uses) with the
     // inline relay script. relay.js is NOT under installPath; it lives at
     // /tmp/.artizo/bin/relay.js, so a path-based relay is wrong here.
@@ -274,6 +292,19 @@ export class PortForwarder implements IPortForwarder {
       tcpRelayScript(containerPort, containerHost),
     ], { stdio: ['pipe', 'pipe', 'pipe'] });
 
+    socket.removeListener('close', onEarlyClose);
+    socket.removeListener('error', onEarlyClose);
+
+    if (socketClosed || socket.destroyed || this.disposed || this.forwards.get(key) !== forward) {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        /* best effort */
+      }
+      socket.destroy();
+      return;
+    }
+
     const connEntry = { socket, process: child };
     forward.connections.add(connEntry);
 
@@ -287,8 +318,6 @@ export class PortForwarder implements IPortForwarder {
     });
 
     pipeDockerRelay(child, socket);
-
-    let socketClosed = false;
 
     // Clean up on socket close
     socket.on('close', () => {

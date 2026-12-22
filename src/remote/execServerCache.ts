@@ -19,6 +19,9 @@ let _unavailableReason: string | undefined;
 
 export function setActiveExecServer(execServer: ExecServer | undefined): void {
   _active = execServer;
+  if (execServer) {
+    _unavailableReason = undefined;
+  }
 }
 
 export function getActiveExecServer(): ExecServer | undefined {

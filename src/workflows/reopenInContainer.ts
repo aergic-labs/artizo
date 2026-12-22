@@ -92,9 +92,10 @@ export async function reopenInContainer(
       return;
     }
 
+    const lowerMsg = error.message.toLowerCase();
     if (
-      error.message.includes("user cancelled") ||
-      error.message.includes("awaiting creation")
+      lowerMsg.includes("user cancelled") ||
+      lowerMsg.includes("awaiting creation")
     ) {
       return;
     }
@@ -168,7 +169,7 @@ export async function reopenInContainerCore(
         const platformTarget = (
           await getPlatformAdapter()
         ).name.toLowerCase();
-        const ids = new Set<string>();
+        let existingContainerId: string | undefined;
         for (const label of [
           "artizo.local_folder",
           "devcontainer.local_folder",
@@ -186,11 +187,12 @@ export async function reopenInContainerCore(
             "--filter",
             `label=artizo.target=${platformTarget}`,
           ]);
-          for (const id of psResult.stdout.trim().split("\n").filter(Boolean)) {
-            ids.add(id);
+          const first = psResult.stdout.trim().split("\n").find(Boolean);
+          if (first) {
+            existingContainerId = first;
+            break;
           }
         }
-        let existingContainerId = ids.values().next().value;
 
         // Fallback: if the config file moved (e.g. .devcontainer.json ->
         // .devcontainer/devcontainer.json), the config_file filter would miss
@@ -198,7 +200,6 @@ export async function reopenInContainerCore(
         // local_folder + target only, so we reconnect instead of building a
         // second container and orphaning the first.
         if (!existingContainerId) {
-          const fallbackIds = new Set<string>();
           for (const label of [
             "artizo.local_folder",
             "devcontainer.local_folder",
@@ -213,14 +214,12 @@ export async function reopenInContainerCore(
               "--filter",
               `label=artizo.target=${platformTarget}`,
             ]);
-            for (const id of psResult.stdout
-              .trim()
-              .split("\n")
-              .filter(Boolean)) {
-              fallbackIds.add(id);
+            const first = psResult.stdout.trim().split("\n").find(Boolean);
+            if (first) {
+              existingContainerId = first;
+              break;
             }
           }
-          existingContainerId = fallbackIds.values().next().value;
         }
 
         let containerId: string;

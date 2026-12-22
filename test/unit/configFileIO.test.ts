@@ -9,7 +9,10 @@ import {
   writeTempConfigFile,
   removeTempConfigFile,
 } from "../../src/config/configFileIO";
-import { setActiveExecServer } from "../../src/remote/execServerCache";
+import {
+  setActiveExecServer,
+  setExecServerUnavailable,
+} from "../../src/remote/execServerCache";
 import type { ExecServer } from "../../src/remote/execServerBridge";
 
 function makeExecServer(files: Map<string, string>): ExecServer {
@@ -54,7 +57,10 @@ function makeExecServer(files: Map<string, string>): ExecServer {
 }
 
 describe("configFileIO", () => {
-  afterEach(() => setActiveExecServer(undefined));
+  afterEach(() => {
+    setActiveExecServer(undefined);
+    setExecServerUnavailable(undefined);
+  });
 
   it("reads, writes, and removes via the ExecServer when active", async () => {
     const files = new Map([
@@ -77,5 +83,26 @@ describe("configFileIO", () => {
   it("throws when the remote file is missing", async () => {
     setActiveExecServer(makeExecServer(new Map()));
     await expect(readConfigFileText("/nope.json")).rejects.toThrow("ENOENT");
+  });
+
+  it("refuses to fall back to local fs when ExecServer is unavailable", async () => {
+    setExecServerUnavailable("SSH extension lacks ExecServer");
+    await expect(readConfigFileText("/etc/hosts")).rejects.toThrow(
+      "SSH extension lacks ExecServer",
+    );
+    await expect(writeTempConfigFile("x.json", "{}")).rejects.toThrow(
+      "SSH extension lacks ExecServer",
+    );
+  });
+
+  it("refuses to fall back to local fs when active ExecServer lacks fs", async () => {
+    setActiveExecServer({
+      tcpConnect: async () => {
+        throw new Error("not used");
+      },
+    } as unknown as ExecServer);
+    await expect(readConfigFileText("/etc/hosts")).rejects.toThrow(
+      /does not support filesystem/i,
+    );
   });
 });

@@ -4,6 +4,9 @@
  */
 
 import { describe, it, expect, vi } from "vitest";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 
 vi.mock("vscode", () => ({
   workspace: {
@@ -24,6 +27,7 @@ import {
   ExecWrapperClient,
   getOrCreateExecWrapper,
   setExecWrapperExtensionPath,
+  startExecWrapper,
 } from "../../src/remote/execWrapperClient";
 import { createRemoteCliHost } from "../../src/remote/remoteCliHost";
 import type { ExecServer, SpawnedCommand } from "../../src/remote/execServerBridge";
@@ -174,6 +178,20 @@ describe("ExecWrapperClient", () => {
     wrapper.exitResolve({ status: 0 });
     await flush();
 
+    expect(client.isClosed()).toBe(true);
+    expect(() => client.exec({ cmd: "ls" })).toThrow(/closed/);
+  });
+
+  it("marks closed and rejects pending execs on shutdown()", async () => {
+    const wrapper = fakeWrapper();
+    const client = new ExecWrapperClient(wrapper.proc);
+    const handle = client.exec({ cmd: "sleep", args: ["10"] });
+    const settled = handle.exit.catch((e: Error) => e);
+    await flush();
+
+    client.shutdown();
+    expect(client.isClosed()).toBe(true);
+    expect(((await settled) as Error).message).toMatch(/shut down/);
     expect(() => client.exec({ cmd: "ls" })).toThrow(/closed/);
   });
 });
@@ -198,6 +216,187 @@ describe("getOrCreateExecWrapper", () => {
     expect(a).toBe(b);
     // Binary is missing, so the wrapper is unavailable.
     await expect(a).resolves.toBeUndefined();
+  });
+});
+
+describe("startExecWrapper install", () => {
+  function makeTempExt(payload: Buffer): string {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "exec-wrapper-test-"));
+    const binDir = path.join(dir, "tools", "exec-wrapper");
+    fs.mkdirSync(binDir, { recursive: true });
+    fs.writeFileSync(path.join(binDir, "exec-wrapper-linux-x64"), payload);
+    return dir;
+  }
+
+  function makeInstallExecServer(remoteStat: { type: number; size: number } | Error) {
+    const writtenPaths: string[] = [];
+    const renamed: Array<[string, string]> = [];
+    const spawnedCmds: Array<{ cmd: string; args: string[] }> = [];
+    const es: ExecServer = {
+      tcpConnect: vi.fn(),
+      env: async () => ({ env: { HOME: "/home/dev" }, osPlatform: "linux" }),
+      spawn: vi.fn(async (cmd: string, args: string[]) => {
+        spawnedCmds.push({ cmd, args });
+        if (cmd === "uname") {
+          return {
+            stdin: { write() {}, end() {} },
+            stdout: {
+              onDidReceiveMessage: (cb) => cb(new Uint8Array(Buffer.from("x86_64\n"))),
+              onEnd: Promise.resolve(),
+            },
+            stderr: { onDidReceiveMessage() {}, onEnd: Promise.resolve() },
+            onExit: Promise.resolve({ status: 0 }),
+          };
+        }
+        if (cmd === "chmod") {
+          return {
+            stdin: { write() {}, end() {} },
+            stdout: { onDidReceiveMessage() {}, onEnd: Promise.resolve() },
+            stderr: { onDidReceiveMessage() {}, onEnd: Promise.resolve() },
+            onExit: Promise.resolve({ status: 0 }),
+          };
+        }
+        return {
+          stdin: { write() {}, end() {} },
+          stdout: { onDidReceiveMessage() {}, onEnd: Promise.resolve() },
+          stderr: { onDidReceiveMessage() {}, onEnd: Promise.resolve() },
+          onExit: new Promise<{ status: number }>(() => {}),
+        };
+      }),
+      fs: {
+        stat: vi.fn(async () => {
+          if (remoteStat instanceof Error) throw remoteStat;
+          return { ...remoteStat, mtime: 0, ctime: 0 };
+        }),
+        mkdirp: vi.fn(async () => {}),
+        write: vi.fn(async (p: string) => {
+          writtenPaths.push(p);
+          return {
+            stream: { write() {}, end() {} },
+            done: Promise.resolve(),
+          };
+        }),
+        read: vi.fn(),
+        rm: vi.fn(),
+        rename: vi.fn(async (from: string, to: string) => {
+          renamed.push([from, to]);
+        }),
+        readdir: vi.fn(async () => []),
+      },
+    };
+    return { es, writtenPaths, renamed, spawnedCmds };
+  }
+
+  it("skips upload when the remote binary already has the same size", async () => {
+    const payload = Buffer.from("wrapper-binary-bytes");
+    const extDir = makeTempExt(payload);
+    try {
+      const { es, writtenPaths, renamed, spawnedCmds } = makeInstallExecServer({
+        type: 1,
+        size: payload.length,
+      });
+      const client = await startExecWrapper(es, extDir);
+      expect(client).toBeDefined();
+      expect(writtenPaths).toEqual([]);
+      expect(renamed).toEqual([]);
+      expect(spawnedCmds.map((c) => c.cmd)).toEqual([
+        "uname",
+        "/home/dev/.artizo/exec-wrapper/exec-wrapper-linux-x64",
+      ]);
+    } finally {
+      fs.rmSync(extDir, { recursive: true, force: true });
+    }
+  });
+
+  it("stages to a sibling temp file, chmods it, and renames into place when missing or different size", async () => {
+    const payload = Buffer.from("wrapper-binary-bytes");
+    const extDir = makeTempExt(payload);
+    try {
+      const { es, writtenPaths, renamed, spawnedCmds } = makeInstallExecServer({
+        type: 1,
+        size: payload.length + 10,
+      });
+      const client = await startExecWrapper(es, extDir);
+      expect(client).toBeDefined();
+      const target = "/home/dev/.artizo/exec-wrapper/exec-wrapper-linux-x64";
+      expect(writtenPaths).toHaveLength(1);
+      expect(writtenPaths[0]).toMatch(
+        /^\/home\/dev\/\.artizo\/exec-wrapper\/exec-wrapper-linux-x64\.tmp\.[0-9a-f]{8}$/,
+      );
+      expect(renamed).toEqual([[writtenPaths[0], target]]);
+      expect(spawnedCmds).toContainEqual({
+        cmd: "chmod",
+        args: ["+x", writtenPaths[0]],
+      });
+    } finally {
+      fs.rmSync(extDir, { recursive: true, force: true });
+    }
+  });
+
+  it("aborts install and removes temp file when chmod +x exits non-zero", async () => {
+    const payload = Buffer.from("wrapper-binary-bytes");
+    const extDir = makeTempExt(payload);
+    try {
+      const { es, writtenPaths, renamed } = makeInstallExecServer(new Error("ENOENT"));
+      const origSpawn = es.spawn!;
+      es.spawn = vi.fn(async (cmd: string, args: string[]) => {
+        if (cmd === "chmod") {
+          return {
+            stdin: { write() {}, end() {} },
+            stdout: { onDidReceiveMessage() {}, onEnd: Promise.resolve() },
+            stderr: { onDidReceiveMessage() {}, onEnd: Promise.resolve() },
+            onExit: Promise.resolve({ status: 1 }),
+          };
+        }
+        return origSpawn(cmd, args);
+      });
+      const client = await startExecWrapper(es, extDir);
+      expect(client).toBeUndefined();
+      expect(writtenPaths).toHaveLength(1);
+      expect(renamed).toEqual([]);
+      expect(es.fs!.rm).toHaveBeenCalledWith(writtenPaths[0]);
+    } finally {
+      fs.rmSync(extDir, { recursive: true, force: true });
+    }
+  });
+
+  it("evicts cached wrapper from getOrCreateExecWrapper when it exits", async () => {
+    const payload = Buffer.from("wrapper-binary-bytes");
+    const extDir = makeTempExt(payload);
+    try {
+      setExecWrapperExtensionPath(extDir);
+      const exitResolvers: Array<(v: { status: number }) => void> = [];
+      const { es } = makeInstallExecServer({ type: 1, size: payload.length });
+      const origSpawn = es.spawn!;
+      es.spawn = vi.fn(async (cmd: string, args: string[]) => {
+        if (cmd.includes("exec-wrapper-linux-x64")) {
+          let resolveExit!: (v: { status: number }) => void;
+          const onExit = new Promise<{ status: number }>((r) => (resolveExit = r));
+          exitResolvers.push(resolveExit);
+          return {
+            stdin: { write() {}, end() {} },
+            stdout: { onDidReceiveMessage() {}, onEnd: Promise.resolve() },
+            stderr: { onDidReceiveMessage() {}, onEnd: Promise.resolve() },
+            onExit,
+          };
+        }
+        return origSpawn(cmd, args);
+      });
+
+      const first = await getOrCreateExecWrapper(es);
+      expect(first).toBeDefined();
+      expect(await getOrCreateExecWrapper(es)).toBe(first);
+
+      exitResolvers[0]({ status: 1 });
+      await flush();
+
+      const second = await getOrCreateExecWrapper(es);
+      expect(second).toBeDefined();
+      expect(second).not.toBe(first);
+    } finally {
+      setExecWrapperExtensionPath(undefined);
+      fs.rmSync(extDir, { recursive: true, force: true });
+    }
   });
 });
 

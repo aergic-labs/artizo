@@ -207,7 +207,7 @@ export class ConfigEditService {
     const configUri = await this.getConfigPath();
     if (!configUri) return;
     const active = vscode.window.activeTextEditor;
-    if (active && active.document.uri.fsPath === configUri.fsPath) return;
+    if (active && active.document.uri.toString() === configUri.toString()) return;
     try {
       const doc = await vscode.workspace.openTextDocument(configUri);
       await vscode.window.showTextDocument(doc, {
@@ -227,7 +227,7 @@ export class ConfigEditService {
       return undefined;
     }
     for (const doc of vscode.workspace.textDocuments) {
-      if (doc.uri.fsPath === configUri.fsPath && !doc.isClosed) {
+      if (doc.uri.toString() === configUri.toString() && !doc.isClosed) {
         return doc;
       }
     }
@@ -358,22 +358,30 @@ export class ConfigEditService {
     enabled: boolean,
     mountPath?: string,
   ): Promise<void> {
-    // Compute the host home path for the mountHome feature. In an SSH window
-    // the "host" is the SSH host, so use its HOME and POSIX escaping; using
-    // the apex home would mount the wrong directory.
-    let homePath: string;
-    const execServer = getActiveExecServer();
-    const remoteEnv = execServer?.env ? await execServer.env() : undefined;
-    if (remoteEnv?.env.HOME) {
-      homePath = remoteEnv.env.HOME.replace(/,/g, "\\,");
-    } else {
-      homePath = os.homedir();
-      if (os.platform() === "win32") {
-        homePath = homePath.replace(/\\/g, "/");
-        homePath = homePath.replace(/,/g, "\\,");
-        homePath = homePath.replace(/ /g, "\\ ");
+    // Compute the host home path only for the mountHome feature. In an SSH
+    // window the "host" is the SSH host, so use its HOME and POSIX escaping;
+    // refusing to fall back to the local apex home avoids mounting the wrong dir.
+    let homePath = "";
+    if (feature === "mountHome") {
+      const execServer = getActiveExecServer();
+      if (execServer) {
+        const remoteEnv = execServer.env ? await execServer.env() : undefined;
+        if (!remoteEnv?.env.HOME) {
+          vscode.window.showErrorMessage(
+            "Could not determine remote HOME directory on the SSH host.",
+          );
+          return;
+        }
+        homePath = remoteEnv.env.HOME.replace(/,/g, "\\,");
       } else {
-        homePath = homePath.replace(/,/g, "\\,");
+        homePath = os.homedir();
+        if (os.platform() === "win32") {
+          homePath = homePath.replace(/\\/g, "/");
+          homePath = homePath.replace(/,/g, "\\,");
+          homePath = homePath.replace(/ /g, "\\ ");
+        } else {
+          homePath = homePath.replace(/,/g, "\\,");
+        }
       }
     }
 
@@ -684,9 +692,7 @@ export class ConfigEditService {
         )
         .then((choice) => {
           if (choice === "Open Backup") {
-            vscode.window.showTextDocument(
-              vscode.Uri.from({ scheme: "file", path: bakPath }),
-            );
+            vscode.window.showTextDocument(bakUri);
           }
         });
     }

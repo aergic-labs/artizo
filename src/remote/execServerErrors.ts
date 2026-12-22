@@ -18,6 +18,9 @@
 
 import type { ExecServer } from "./execServerBridge";
 
+const OS_ERRNO_UNSUPPORTED_RE =
+  /\bE(?:NOTSUP|OPNOTSUPP)\b|operation not supported/i;
+
 const UNSUPPORTED_RE =
   /does not implement|does not support|not implemented|unsupported|not supported/i;
 
@@ -26,6 +29,7 @@ export const EXEC_SERVER_UNSUPPORTED_MESSAGE =
 
 export function isUnsupportedExecServerError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
+  if (OS_ERRNO_UNSUPPORTED_RE.test(msg)) return false;
   return UNSUPPORTED_RE.test(msg);
 }
 

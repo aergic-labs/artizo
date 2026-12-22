@@ -40,4 +40,10 @@ describe("execServerCache", () => {
     setExecServerUnavailable(undefined);
     expect(getExecServerUnavailable()).toBeUndefined();
   });
+
+  it("clears the unavailable reason when an ExecServer is set", () => {
+    setExecServerUnavailable("no exec server");
+    setActiveExecServer({ tcpConnect: vi.fn() } as unknown as ExecServer);
+    expect(getExecServerUnavailable()).toBeUndefined();
+  });
 });

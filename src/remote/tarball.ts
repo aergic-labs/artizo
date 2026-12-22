@@ -16,9 +16,18 @@
  * strip are absolute or contain a `..` segment.
  */
 
-import { gunzipSync } from "node:zlib";
+import { gunzip } from "node:zlib";
+import { promisify } from "node:util";
+
+const gunzipAsync = promisify(gunzip);
 
 const BLOCK = 512;
+/** Tar bytes scanned between event-loop yields. */
+const WALK_SLICE = 1 << 20;
+
+/** Yield so timers, IPC, and other extensions keep running. */
+const yieldToLoop = (): Promise<void> =>
+  new Promise<void>((resolve) => setImmediate(resolve));
 
 function cString(buf: Buffer, start: number, len: number): string {
   const slice = buf.subarray(start, start + len);
@@ -64,11 +73,16 @@ function paxPath(data: Buffer): string | undefined {
 /**
  * Throw when the gzipped tar has an entry that could redirect a write
  * outside the install directory.
+ *
+ * Async on purpose. The REH tarball is ~90MB compressed and the block walk
+ * runs over several hundred MB decompressed; done synchronously it blocks the
+ * extension host long enough to stall zygos' keepalive, which then reaps the
+ * ssh session mid-upload. Decompress off-thread and yield while scanning.
  */
-export function validateServerTarball(gz: Buffer): void {
+export async function validateServerTarball(gz: Buffer): Promise<void> {
   let tar: Buffer;
   try {
-    tar = gunzipSync(gz);
+    tar = await gunzipAsync(gz);
   } catch (err) {
     throw new Error(
       `Server tarball is not valid gzip: ${err instanceof Error ? err.message : String(err)}`,
@@ -76,10 +90,15 @@ export function validateServerTarball(gz: Buffer): void {
   }
 
   let pos = 0;
+  let yieldedAt = 0;
   let longName: string | undefined;
   let paxName: string | undefined;
 
   while (pos + BLOCK <= tar.length) {
+    if (pos - yieldedAt >= WALK_SLICE) {
+      await yieldToLoop();
+      yieldedAt = pos;
+    }
     if (tar.subarray(pos, pos + BLOCK).every((b) => b === 0)) break;
 
     let name = cString(tar, pos, 100);

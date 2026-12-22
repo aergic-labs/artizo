@@ -14,8 +14,11 @@
  */
 
 import { getLogger } from "../utils/logger";
-import { getActiveExecServer } from "./execServerCache";
-import { getOrCreateRemoteCliHost, type RemoteCliHost } from "./remoteCliHost";
+import {
+  getActiveExecServer,
+  getExecServerUnavailable,
+} from "./execServerCache";
+import { getOrCreateRemoteCliHost } from "./remoteCliHost";
 
 function vendorRunWithCLIHost(): (<T>(host: unknown, fn: () => T) => T) | undefined {
   try {
@@ -45,28 +48,20 @@ export async function withRemoteCliHost<T>(
 ): Promise<T> {
   const execServer = getActiveExecServer();
   if (!execServer) {
+    const reason = getExecServerUnavailable();
+    if (reason) throw new Error(reason);
     getLogger().info(`[cliHost] no active ExecServer; local host (cwd=${cwd})`);
     return fn();
   }
 
   const runWith = vendorRunWithCLIHost();
   if (!runWith) {
-    getLogger().warn(
-      "[cliHost] vendored runWithCLIHost missing; CLI will use a local host",
+    throw new Error(
+      "Vendored devcontainers CLI is missing runWithCLIHost; refusing to run against the local host.",
     );
-    return fn();
   }
 
-  let host: RemoteCliHost;
-  try {
-    host = await getOrCreateRemoteCliHost(execServer, cwd, extraEnv);
-  } catch (err: unknown) {
-    getLogger().warn(
-      `[cliHost] cannot build RemoteCliHost: ${err instanceof Error ? err.message : String(err)}`,
-    );
-    return fn();
-  }
-
+  const host = await getOrCreateRemoteCliHost(execServer, cwd, extraEnv);
   getLogger().info(
     `[cliHost] running CLI with RemoteCliHost cwd=${cwd} platform=${host.platform}`,
   );

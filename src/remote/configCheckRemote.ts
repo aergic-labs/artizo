@@ -46,15 +46,16 @@ export async function remoteFindContainer(
   execServer: ExecServer,
   hostWorkspacePath: string,
   log: LogFn,
+  dockerPath?: string,
 ): Promise<string | undefined> {
   // Prefer a running container: after a rebuild the stopped predecessor still
   // carries the same labels, and its relay meta file is stale or gone.
+  const docker = dockerPath ?? getDockerPath();
   for (const all of [false, true]) {
-    const ids = new Set<string>();
     for (const label of ["artizo.local_folder", "devcontainer.local_folder"]) {
       const result = await remoteExec(
         execServer,
-        getDockerPath(),
+        docker,
         [
           "ps",
           ...(all ? ["-a"] : []),
@@ -66,12 +67,9 @@ export async function remoteFindContainer(
         log,
       );
       if (result.status !== 0) continue;
-      for (const id of result.stdout.trim().split("\n").filter(Boolean)) {
-        ids.add(id);
-      }
+      const first = result.stdout.trim().split("\n").find(Boolean);
+      if (first) return first;
     }
-    const first = ids.values().next().value;
-    if (first) return first;
   }
   return undefined;
 }
@@ -115,11 +113,12 @@ export async function checkContainerConfigRemote(
   execServer: ExecServer,
   containerId: string,
   log: LogFn,
+  dockerPath?: string,
 ): Promise<RemoteCheckOutcome> {
   // 1. Labels.
   const inspect = await remoteExec(
     execServer,
-    getDockerPath(),
+    dockerPath ?? getDockerPath(),
     ["inspect", containerId, "--format", "{{json .Config.Labels}}"],
     log,
   );
@@ -153,7 +152,11 @@ export async function checkContainerConfigRemote(
   let config: Record<string, unknown>;
   try {
     const { parse } = await import("jsonc-parser");
-    config = parse(cat.stdout) as Record<string, unknown>;
+    const parsed = parse(cat.stdout) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { kind: "skip", reason: "invalid devcontainer.json" };
+    }
+    config = parsed as Record<string, unknown>;
   } catch (err) {
     return {
       kind: "skip",

@@ -116,9 +116,15 @@ export async function saveAttachConfig(config: AttachConfig): Promise<void> {
   const execServer = getActiveExecServer();
 
   if (execServer?.fs) {
-    await execServer.fs.mkdirp(await getAttachConfigDir());
+    const remoteDir = await remoteAttachConfigDir();
+    if (!remoteDir) {
+      throw new Error(
+        "ExecServer did not report HOME; cannot save remote attach config.",
+      );
+    }
+    await execServer.fs.mkdirp(remoteDir);
     const { stream, done } = await execServer.fs.write(
-      await getAttachConfigPath(config.containerName),
+      path.posix.join(remoteDir, attachConfigFileName(config.containerName)),
     );
     stream.write(new Uint8Array(Buffer.from(body, "utf-8")));
     stream.end();
@@ -213,13 +219,16 @@ export async function attachToContainer(
       `${BRAND}: Attaching to Container`,
       async (progress, token) => {
         progress.report({ message: "Ensuring server is installed..." });
+        throwIfCancelled(token);
 
         await serverManager.ensureInstalled(selectedContainer!.id, existingConfig?.remoteUser);
+        throwIfCancelled(token);
 
         // Resolve remoteUser via preflight (cached from ensureInstalled).
         // Falls back to undefined if the user doesn't exist.
         const attachRemoteUser =
           await serverManager.preflightRemoteUser(selectedContainer!.id, existingConfig?.remoteUser);
+        throwIfCancelled(token);
 
         // Install extensions declared in the attach config (if any).
         // Downloads on the host, then docker cp + unzip into the
@@ -234,12 +243,14 @@ export async function attachToContainer(
             existingConfig.extensions,
             attachRemoteUser,
           );
+          throwIfCancelled(token);
         }
 
         const serverInfo = await serverManager.start(selectedContainer!.id, attachRemoteUser);
         serverPort = serverInfo.port;
         serverInstallPath = serverInfo.installPath;
         serverConnectionToken = serverInfo.connectionToken;
+        throwIfCancelled(token);
 
         await gitConfigCopier.copyGitConfig(selectedContainer!.id, undefined, attachRemoteUser);
         throwIfCancelled(token);
@@ -250,6 +261,9 @@ export async function attachToContainer(
       containerName: selectedContainer.name,
       containerId: selectedContainer.id,
       workspaceFolder,
+      ...(existingConfig?.remoteUser && {
+        remoteUser: existingConfig.remoteUser,
+      }),
       ...(existingConfig?.extensions && {
         extensions: existingConfig.extensions,
       }),

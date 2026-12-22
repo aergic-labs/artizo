@@ -194,7 +194,7 @@ export class ContainerExplorerProvider implements IContainerExplorerProvider {
       showCollapseAll: true,
     });
 
-    context.subscriptions.push(treeView);
+    context.subscriptions.push(treeView, provider);
 
     context.subscriptions.push(
       // View title + refresh
@@ -272,6 +272,14 @@ export class ContainerExplorerProvider implements IContainerExplorerProvider {
   }
 
   dispose(): void {
+    for (const stream of activeLogStreams.values()) {
+      try {
+        stream.dispose();
+      } catch {
+        /* best effort */
+      }
+    }
+    activeLogStreams.clear();
     this._onDidChangeTreeData.dispose();
   }
 }
@@ -321,7 +329,9 @@ async function connectToTarget(
   if (target.type === "running-container" && target.containerId) {
     const tier = getTier();
     const isRemoteSsh =
-      tier.tier === ExecutionTier.RemoteSSH && tier.owner === "ui";
+      (tier.tier === ExecutionTier.RemoteSSH ||
+        tier.tier === ExecutionTier.RemoteSSHDevContainer) &&
+      tier.owner === "ui";
 
     if (isRemoteSsh) {
       // A bare `attached-container+<id>` would resolve in this window and leave
@@ -407,6 +417,8 @@ async function removeContainer(target: ContainerTarget): Promise<void> {
 // Track the active logs stream per container id so reopening logs replaces
 // the old stream instead of leaking a forever-tail docker process.
 const activeLogStreams = new Map<string, vscode.Disposable>();
+let logStreamSeq = 0;
+const latestLogRequest = new Map<string, number>();
 
 /**
  * Stream `docker logs -f` for a container into an Output channel.
@@ -423,6 +435,8 @@ const activeLogStreams = new Map<string, vscode.Disposable>();
 async function showContainerLogs(target: ContainerTarget): Promise<void> {
   const containerId = target.containerId;
   if (!containerId) return;
+  const reqId = ++logStreamSeq;
+  latestLogRequest.set(containerId, reqId);
   const existing = activeLogStreams.get(containerId);
   if (existing) {
     existing.dispose();
@@ -434,10 +448,28 @@ async function showContainerLogs(target: ContainerTarget): Promise<void> {
   const child = await dockerSpawn(docker, ["logs", "-f", containerId], {
     stdio: ["ignore", "pipe", "pipe"],
   });
-  child.stdout?.on("data", (d: Buffer) => channel.append(d.toString()));
-  child.stderr?.on("data", (d: Buffer) => channel.append(d.toString()));
+  // If another logs request superseded this one while dockerSpawn was pending,
+  // tear down this stale child and channel instead of overwriting the newer one.
+  if (latestLogRequest.get(containerId) !== reqId) {
+    try {
+      child.kill();
+    } catch {
+      /* already exited */
+    }
+    channel.dispose();
+    return;
+  }
+  let disposed = false;
+  child.stdout?.on("data", (d: Buffer) => {
+    if (!disposed) channel.append(d.toString());
+  });
+  child.stderr?.on("data", (d: Buffer) => {
+    if (!disposed) channel.append(d.toString());
+  });
   const dispose: vscode.Disposable = {
     dispose: () => {
+      if (disposed) return;
+      disposed = true;
       try {
         child.kill();
       } catch {
@@ -447,8 +479,12 @@ async function showContainerLogs(target: ContainerTarget): Promise<void> {
     },
   };
   child.on("exit", () => {
-    activeLogStreams.delete(containerId);
-    channel.appendLine("\n[logs stream ended]");
+    if (activeLogStreams.get(containerId) === dispose) {
+      activeLogStreams.delete(containerId);
+    }
+    if (!disposed) {
+      channel.appendLine("\n[logs stream ended]");
+    }
   });
   activeLogStreams.set(containerId, dispose);
 }

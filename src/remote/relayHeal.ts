@@ -72,46 +72,6 @@ async function remoteExec(
 }
 
 /**
- * Quick liveness probe for the relay port via the ExecServer's tcpConnect.
- * Returns false when nothing is listening.
- */
-export async function probeRelaySocket(
-  execServer: ExecServer,
-  port: number,
-  log: LogFn,
-  timeoutMs = 2_000,
-): Promise<boolean> {
-  const timer = new Promise<boolean>((resolve) =>
-    setTimeout(() => resolve(false), timeoutMs),
-  );
-  try {
-    const result = await Promise.race([
-      execServer.tcpConnect("127.0.0.1", port).then(({ stream, done }) => {
-        try {
-          stream.end();
-        } catch {
-          /* best effort */
-        }
-        void done.catch(() => {
-          /* expected on refused */
-        });
-        return true;
-      }),
-      timer,
-    ]);
-    log(
-      `[relay-heal] probe 127.0.0.1:${port} -> ${result ? "alive" : "no-response"}`,
-    );
-    return result;
-  } catch (err: unknown) {
-    log(
-      `[relay-heal] probe 127.0.0.1:${port} threw: ${err instanceof Error ? err.message : String(err)}`,
-    );
-    return false;
-  }
-}
-
-/**
  * Re-spawn the relay daemon on the SSH host from the heal info in its meta
  * file. Returns a typed result; the caller probes before and bridges after.
  */
@@ -169,9 +129,10 @@ export async function healRelay(
   );
 
   // 2. Verify the container is still present and running.
+  const dockerPath = relayMeta.dockerPath ?? getDockerPath();
   const inspect = await remoteExec(
     execServer,
-    getDockerPath(),
+    dockerPath,
     ["inspect", relayMeta.containerId, "--format", "{{.State.Running}}"],
     log,
   );
@@ -187,7 +148,7 @@ export async function healRelay(
     containerId: relayMeta.containerId,
     containerPort: relayMeta.containerPort,
     nodePath: relayMeta.nodePath,
-    dockerPath: relayMeta.dockerPath ?? "docker",
+    dockerPath,
     port: 0,
     pidFile,
     metaFile,
@@ -199,7 +160,8 @@ export async function healRelay(
     daemonHash: relayMeta.daemonHash ?? "",
   };
 
-  // Delete the pid file first so its reappearance is the readiness signal.
+  // Delete the pid file first so its reappearance is the readiness signal
+  // (relayDaemon writes metaFile atomically before writing pidFile).
   try {
     await execServer.fs.rm(pidFile);
   } catch {
@@ -211,15 +173,27 @@ export async function healRelay(
     JSON.stringify(config),
   ]);
   spawned.stdout.onDidReceiveMessage(() => {});
-  spawned.stderr.onDidReceiveMessage(() => {});
-  void spawned.onExit.catch(() => {});
+  const stderrChunks: Uint8Array[] = [];
+  spawned.stderr.onDidReceiveMessage((d) => stderrChunks.push(d));
+  let exitStatus: number | undefined;
+  void spawned.onExit
+    .then((e) => {
+      exitStatus = e.status;
+    })
+    .catch(() => {});
 
   // 4. Wait for the relay to write its pid file (it does so once listening).
-  const ok = await waitForPidFile(execServer, pidFile, metaFileTimeoutMs);
-  if (!ok) {
+  const error = await waitForPidFile(
+    execServer,
+    pidFile,
+    metaFileTimeoutMs,
+    () => exitStatus,
+    () => Buffer.concat(stderrChunks).toString("utf-8").trim(),
+  );
+  if (error) {
     return {
       kind: "error",
-      message: `Relay did not start within ${metaFileTimeoutMs}ms`,
+      message: error,
     };
   }
   log(`[relay-heal] relay respawned`);
@@ -230,20 +204,32 @@ async function waitForPidFile(
   execServer: ExecServer,
   pidFile: string,
   timeoutMs: number,
-): Promise<boolean> {
+  getExitStatus: () => number | undefined,
+  getStderr: () => string,
+): Promise<string | undefined> {
   const remoteFs = execServer.fs;
-  if (!remoteFs) return false;
+  if (!remoteFs) return "ExecServer has no fs";
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
       await remoteFs.stat(pidFile);
-      return true;
+      return undefined;
     } catch {
       /* not yet */
     }
+    const status = getExitStatus();
+    if (status !== undefined && status !== 0) {
+      const stderr = getStderr();
+      return stderr
+        ? `Relay launcher exited with status ${status}: ${stderr}`
+        : `Relay launcher exited with status ${status}`;
+    }
     await new Promise((r) => setTimeout(r, 100));
   }
-  return false;
+  const stderr = getStderr();
+  return stderr
+    ? `Relay did not start within ${timeoutMs}ms: ${stderr}`
+    : `Relay did not start within ${timeoutMs}ms`;
 }
 
 function friendlyName(hostWorkspacePath: string, containerId: string): string {

@@ -80,6 +80,8 @@ interface StableProxyPayload {
   sshPort?: number;
   hostWorkspacePath: string;
   workspacePath: string;
+  /** Set for attached-container over SSH. */
+  containerId?: string;
 }
 
 /** Result of resolving an authority: success or error. */
@@ -301,59 +303,56 @@ export class RemoteAuthorityResolver {
 
   /**
    * Run the config drift check for a container on an SSH host, via the
-   * ExecServer. Returns "ok" to proceed or "abort" (user chose Rebuild:
-   * the prompt directs them to run Rebuild from the plain-SSH window,
-   * since this side cannot drive a rebuild).
+   * ExecServer. Never blocks resolve on check failure or user notification.
    */
   private async checkRemoteConfig(
     execServer: ExecServerLike,
     proxy: StableProxyPayload,
-  ): Promise<"ok" | "abort"> {
+    knownContainerId?: string,
+    dockerPath?: string,
+  ): Promise<void> {
     try {
-      const { checkContainerConfigRemote } = await import(
+      const { checkContainerConfigRemote, remoteFindContainer } = await import(
         "./configCheckRemote.js"
       );
-      // Find the container by the host workspace folder label.
-      if (!proxy.hostWorkspacePath) {
-        return "ok";
-      }
-      const { remoteFindContainer } = await import("./configCheckRemote.js");
-      const containerId = await remoteFindContainer(
-        execServer,
-        proxy.hostWorkspacePath,
-        (m) => log.debug(m),
-      );
+      const containerId =
+        knownContainerId ??
+        (proxy.hostWorkspacePath
+          ? await remoteFindContainer(
+              execServer,
+              proxy.hostWorkspacePath,
+              (m) => log.debug(m),
+              dockerPath,
+            )
+          : undefined);
       if (!containerId) {
-        return "ok";
+        return;
       }
       const outcome = await checkContainerConfigRemote(
         execServer,
         containerId,
         (m) => log.debug(m),
+        dockerPath,
       );
       if (outcome.kind === "changed") {
-        await vscode.window.showWarningMessage(
+        void vscode.window.showWarningMessage(
           `Container config has changed: ${outcome.files.join(", ")}. To rebuild, open the folder on the SSH host and run 'Artizo: Rebuild Container'.`,
-          "Continue anyway",
         );
-        return "ok";
+        return;
       }
       if (outcome.kind === "no-label") {
-        await vscode.window.showWarningMessage(
+        void vscode.window.showWarningMessage(
           "This container predates config tracking. To enable change detection, rebuild it from the SSH host window.",
-          "Continue anyway",
         );
-        return "ok";
+        return;
       }
       if (outcome.kind === "skip") {
         log.info(`Config drift check skipped: ${outcome.reason}`);
       }
-      return "ok";
     } catch (err: unknown) {
       log.error(
         `Config drift check failed: ${err instanceof Error ? err.message : String(err)}`,
       );
-      return "ok"; // never block resolve on a check failure
     }
   }
 
@@ -375,6 +374,7 @@ export class RemoteAuthorityResolver {
     const identity: StableWorkspaceIdentity = {
       hostWorkspacePath: proxy.hostWorkspacePath,
       workspacePath: proxy.workspacePath,
+      ...(proxy.containerId ? { containerId: proxy.containerId } : {}),
     };
 
     // Chained authority: VS Code passes the parent's ExecServer in the
@@ -397,16 +397,6 @@ export class RemoteAuthorityResolver {
       };
     }
 
-    // Config drift check on the SSH host via the ExecServer. Runs before the
-    // bridge is established; a mismatch prompt may abort the resolve.
-    const checkOutcome = await this.checkRemoteConfig(execServer, proxy);
-    if (checkOutcome === "abort") {
-      return {
-        type: "error",
-        message: "Container configuration changed; rebuild requested.",
-      };
-    }
-
     const uid = await remoteUid(execServer);
     if (uid === undefined) {
       return {
@@ -420,6 +410,16 @@ export class RemoteAuthorityResolver {
     // Read the relay's port from its meta file. If nothing is listening, heal
     // the relay (idle timeout, reboot, crash) and re-read.
     let meta = await readRelayMeta(execServer, metaFile);
+
+    // Config drift check on the SSH host via the ExecServer, reusing
+    // meta.containerId / meta.dockerPath when available.
+    await this.checkRemoteConfig(
+      execServer,
+      proxy,
+      meta?.containerId ?? proxy.containerId,
+      meta?.dockerPath,
+    );
+
     let port = meta?.port;
     if (!port || !(await isRelayLive(execServer, port))) {
       const { healRelay } = await import("./relayHeal.js");
@@ -431,8 +431,15 @@ export class RemoteAuthorityResolver {
       }
       if (heal.kind === "error") {
         log.error(`Relay heal failed: ${heal.message}`);
-      } else if (heal.kind === "no-heal-info") {
+        return { type: "error", message: heal.message };
+      }
+      if (heal.kind === "no-heal-info") {
         log.info("Relay heal skipped: no meta file on the SSH host");
+        return {
+          type: "error",
+          message:
+            "The container relay is not running and has no heal info on the SSH host. Reopen the folder over SSH and try again.",
+        };
       }
       meta = await readRelayMeta(execServer, metaFile);
       port = meta?.port;
@@ -453,6 +460,7 @@ export class RemoteAuthorityResolver {
       meta?.containerId,
       meta?.nodePath,
       (m) => log.debug(m),
+      meta?.dockerPath,
     );
     if (!token) {
       return {
@@ -468,6 +476,15 @@ export class RemoteAuthorityResolver {
         "127.0.0.1",
         port,
       );
+      // Stop any prior bridges from earlier resolve attempts in this window.
+      for (const prev of this.tunnels.values()) {
+        try {
+          prev.stop();
+        } catch {
+          /* best effort */
+        }
+      }
+      this.tunnels.clear();
       const localPort = controller.localPort;
       this.tunnels.set(localPort, controller);
       return {
@@ -870,10 +887,20 @@ export class RemoteAuthorityResolver {
       return;
     }
 
+    // Chained devcontainer-over-SSH authorities carry a JSON proxy payload in
+    // `id`, not a bare workspace path or container id. Unwrap it so we query
+    // Docker with the host workspace path instead of raw JSON.
+    const proxy = tryParseProxyPayload(id);
+    const lookupKey = proxy ? proxy.hostWorkspacePath : id;
     const containerId =
       scheme === SCHEME_ATTACHED_CONTAINER
-        ? id
-        : await this.findContainerByLabel(id);
+        ? !proxy
+          ? id
+          : proxy.containerId ??
+            (lookupKey ? await this.findContainerByLabel(lookupKey) : undefined)
+        : lookupKey
+          ? await this.findContainerByLabel(lookupKey)
+          : undefined;
     if (!containerId) {
       return;
     }
@@ -944,7 +971,6 @@ export class RemoteAuthorityResolver {
     workspacePath: string,
   ): Promise<string | undefined> {
     try {
-      const ids = new Set<string>();
       for (const label of [
         LABEL_LOCAL_FOLDER_ARTIZO,
         LABEL_LOCAL_FOLDER_SPEC,
@@ -960,11 +986,10 @@ export class RemoteAuthorityResolver {
           `label=${label}=${workspacePath}`,
         ]);
         if (result.exitCode !== 0) continue;
-        for (const id of result.stdout.trim().split("\n").filter(Boolean)) {
-          ids.add(id);
-        }
+        const first = result.stdout.trim().split("\n").find(Boolean);
+        if (first) return first;
       }
-      return ids.size > 0 ? ids.values().next().value : undefined;
+      return undefined;
     } catch {
       return undefined;
     }
@@ -1053,6 +1078,9 @@ function tryParseProxyPayload(id: string): StableProxyPayload | undefined {
       via: parsed.via,
       hostWorkspacePath,
       workspacePath: parsed.workspacePath,
+      ...(typeof parsed.containerId === "string" && parsed.containerId
+        ? { containerId: parsed.containerId }
+        : {}),
     };
   }
 
@@ -1096,6 +1124,7 @@ async function readContainerToken(
   containerId: string | undefined,
   nodePath: string | undefined,
   log: (msg: string) => void,
+  dockerPath?: string,
 ): Promise<string | undefined> {
   if (!containerId || !nodePath) return undefined;
   if (typeof execServer.spawn !== "function") {
@@ -1104,7 +1133,7 @@ async function readContainerToken(
   }
   const tokenFile = `${path.posix.dirname(nodePath)}/connection-token`;
   try {
-    const spawned = await execServer.spawn(getDockerPath(), [
+    const spawned = await execServer.spawn(dockerPath ?? getDockerPath(), [
       "exec",
       containerId,
       "cat",

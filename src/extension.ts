@@ -185,9 +185,6 @@ export async function activate(
     return;
   }
 
-  // Cache the remote ExecServer so apex-side Docker ops run on the SSH host.
-  await cacheExecServer(detected);
-
   // `env.remoteAuthority` is empty until a workspace folder is open in a
   // window with no remote extension host. Retry once the folder arrives so
   // the ExecServer still gets cached.
@@ -249,14 +246,29 @@ export async function cacheExecServer(detected: DetectedTier): Promise<void> {
   if (!isSshTier) return;
 
   let authority = detected.remoteAuthority;
-  if (!authority) return;
-  const at = authority.indexOf("@");
-  if (at !== -1) authority = authority.substring(at + 1);
+  if (!authority) {
+    setExecServerUnavailable(
+      "Artizo cannot reach Docker on the SSH host: no remote authority is available yet.",
+    );
+    return;
+  }
+  // Only chained devcontainer authorities (`<scheme>+<hex>@<parent>`) carry a
+  // parent after `@`; plain SSH authorities like `ssh-remote+user@host` must
+  // stay verbatim.
+  if (detected.tier === ExecutionTier.RemoteSSHDevContainer) {
+    const at = authority.indexOf("@");
+    if (at !== -1) authority = authority.substring(at + 1);
+  }
   // The tier already says this is an SSH-class window. Accept any parent
   // scheme the resolver can resolve (`ssh-remote`, `zygos-remote`, fork
   // variants), and reject a bare devcontainer authority (legacy payload
   // with no `@` parent).
-  if (!isSshClassAuthority(authority)) return;
+  if (!isSshClassAuthority(authority)) {
+    setExecServerUnavailable(
+      "Artizo cannot reach Docker on the SSH host: this container window has no parent SSH authority. Reopen the folder over SSH and try again.",
+    );
+    return;
+  }
 
   const scheme = authority.substring(0, authority.indexOf("+"));
   const unavailable = (detail: string): void => {
@@ -265,11 +277,18 @@ export async function cacheExecServer(detected: DetectedTier): Promise<void> {
     getLogger().warn(`[execServer] ${reason}`);
   };
 
-  const get = (
-    vscode.workspace as unknown as {
-      getRemoteExecServer?: (a: string) => Promise<ExecServer | undefined>;
-    }
-  ).getRemoteExecServer;
+  let get: ((a: string) => Promise<ExecServer | undefined>) | undefined;
+  try {
+    get = (
+      vscode.workspace as unknown as {
+        getRemoteExecServer?: (a: string) => Promise<ExecServer | undefined>;
+      }
+    ).getRemoteExecServer;
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    unavailable(`could not be queried (${msg})`);
+    return;
+  }
   if (typeof get !== "function") {
     unavailable("does not expose remote exec servers");
     return;
@@ -426,6 +445,9 @@ async function activateInternal(
 
   // 5. Register authority resolver early (before any async work)
   const resolver = registerResolverEarly(context);
+
+  // 6. Cache the remote ExecServer after resolvers API is verified available.
+  await cacheExecServer(detected);
 
   // 6. Create services with Host
   const services = createServices(

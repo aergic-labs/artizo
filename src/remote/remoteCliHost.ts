@@ -69,13 +69,19 @@ interface ExecHandle {
   terminate(): Promise<void>;
 }
 
+interface HostFacts {
+  envInfo: { env: Record<string, string>; osPlatform: string; osRelease?: string } | undefined;
+  arch: NodeJS.Architecture;
+  uid: number | undefined;
+  gid: number | undefined;
+}
+
 const cache = new WeakMap<ExecServer, Map<string, Promise<RemoteCliHost>>>();
+const hostFactsCache = new WeakMap<ExecServer, Promise<HostFacts>>();
 
 let hostSeq = 0;
 const execServerIds = new WeakMap<object, number>();
 let execSeq = 0;
-/** In-flight remote reads, to expose overlap between our reads and the CLI's. */
-let readsInFlight = 0;
 
 function execServerTag(es: object): number {
   let id = execServerIds.get(es);
@@ -86,19 +92,29 @@ function execServerTag(es: object): number {
   return id;
 }
 
-/** Short caller trace so reads/execs can be attributed to a CLI site. */
-function callerTrace(): string {
-  const lines = (new Error().stack ?? "").split("\n").slice(1);
-  const keep = lines
-    .map((l) => l.trim())
-    .filter(
-      (l) =>
-        !l.includes("remoteCliHost") &&
-        !l.includes("at async " + "readAll") &&
-        !l.includes("node:internal"),
-    )
-    .slice(0, 3);
-  return keep.join(" <- ");
+function getHostFacts(execServer: ExecServer): Promise<HostFacts> {
+  const cached = hostFactsCache.get(execServer);
+  if (cached) return cached;
+  const pending = Promise.all([
+    execServer.env?.(),
+    runCapture(execServer, "uname", ["-m"]),
+    runCapture(execServer, "id", ["-u"]),
+    runCapture(execServer, "id", ["-g"]),
+  ])
+    .then(([envInfo, uname, uidRaw, gidRaw]) => ({
+      envInfo,
+      arch: normalizeArch(uname),
+      uid: parseId(uidRaw),
+      gid: parseId(gidRaw),
+    }))
+    .catch((err) => {
+      if (hostFactsCache.get(execServer) === pending) {
+        hostFactsCache.delete(execServer);
+      }
+      throw err;
+    });
+  hostFactsCache.set(execServer, pending);
+  return pending;
 }
 
 /** Build (or reuse) a RemoteCliHost for `cwd` on this ExecServer. */
@@ -117,7 +133,12 @@ export function getOrCreateRemoteCliHost(
   const key = extraEnv ? `${cwd}\u0000${JSON.stringify(extraEnv)}` : cwd;
   let pending = byCwd.get(key);
   if (!pending) {
-    pending = createRemoteCliHost(execServer, cwd, extraEnv);
+    pending = createRemoteCliHost(execServer, cwd, extraEnv).catch((err) => {
+      if (byCwd!.get(key) === pending) {
+        byCwd!.delete(key);
+      }
+      throw err;
+    });
     byCwd.set(key, pending);
   }
   return pending;
@@ -136,7 +157,7 @@ export async function createRemoteCliHost(
     throw new Error("ExecServer is missing fs/spawn; cannot build RemoteCliHost");
   }
 
-  const envInfo = await execServer.env?.();
+  const { envInfo, arch, uid, gid } = await getHostFacts(execServer);
   const env = {
     ...((envInfo?.env ?? {}) as NodeJS.ProcessEnv),
     ...(extraEnv ?? {}),
@@ -144,14 +165,15 @@ export async function createRemoteCliHost(
   const platform = (envInfo?.osPlatform ?? "linux") as NodeJS.Platform;
   const hostId = ++hostSeq;
   const esTag = execServerTag(execServer);
-  const arch = normalizeArch(await runCapture(execServer, "uname", ["-m"]));
-  const uid = parseId(await runCapture(execServer, "id", ["-u"]));
-  const gid = parseId(await runCapture(execServer, "id", ["-g"]));
 
   // Preferred: the Go exec wrapper, which holds the process handles so
   // terminate() is real. Fallback: ExecServer.spawn, where terminate() closes
   // stdin.
-  const wrapper = await getOrCreateExecWrapper(execServer);
+  const wrapperArch = arch === "x64" || arch === "arm64" ? arch : undefined;
+  let wrapper = await getOrCreateExecWrapper(execServer, {
+    envInfo,
+    arch: wrapperArch,
+  });
 
   getLogger().info(
     `[cliHost] RemoteCliHost#${hostId} execServer#${esTag} cwd=${cwd} platform=${platform} arch=${arch} home=${env.HOME ?? "(none)"} execWrapper=${wrapper ? "yes" : "no"}`,
@@ -162,6 +184,9 @@ export async function createRemoteCliHost(
       getLogger().info(
         `[cliHost] #${hostId} exec ${params.cmd} ${(params.args ?? []).join(" ")} (cwd=${params.cwd ?? cwd})`,
       );
+      if (wrapper?.isClosed?.()) {
+        wrapper = await getOrCreateExecWrapper(execServer);
+      }
       if (wrapper) {
         return wrapperExec(wrapper, params.cmd, params.args ?? [], params.cwd ?? cwd, merged);
       }
@@ -216,21 +241,18 @@ export async function createRemoteCliHost(
       }
     },
     readFile: async (p) => {
-      const started = Date.now();
       try {
-        const buf = await readAll(remoteFs, p, `#${hostId}/es#${esTag}`);
-        getLogger().info(
-          `[cliHost] #${hostId} readFile ${p} -> ${buf.length} bytes in ${Date.now() - started}ms :: ${callerTrace()}`,
-        );
+        const buf = await readAll(remoteFs, p);
+        getLogger().debug(`[cliHost] #${hostId} readFile ${p} -> ${buf.length} bytes`);
         return buf;
       } catch (err: unknown) {
-        getLogger().warn(
-          `[cliHost] #${hostId} readFile ${p} failed after ${Date.now() - started}ms: ${err instanceof Error ? err.message : String(err)} :: ${callerTrace()}`,
-        );
         // The vendored CLI branches on `err.code === 'ENOENT'` (compose .env,
         // lockfile). The exec server reports missing files as status 2 or a
         // "not found" message, so translate rather than leaking that shape.
         if (isMissingError(err)) throw fileNotFound(p);
+        getLogger().warn(
+          `[cliHost] #${hostId} readFile ${p} failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
         throw err;
       }
     },
@@ -289,42 +311,12 @@ function wrapExec(spawned: SpawnedCommand): ExecHandle {
   };
 }
 
-async function readAll(
-  remoteFs: RemoteFs,
-  p: string,
-  tag = "",
-): Promise<Buffer> {
-  readsInFlight++;
-  const started = Date.now();
-  // What the host thinks the file is right now: size/mtime prove whether the
-  // content is there at read time and whether it changed between reads.
-  let statInfo = "stat? ";
-  try {
-    const st = await remoteFs.stat(p);
-    statInfo = `type=${st.type} size=${st.size} mtime=${st.mtime}`;
-  } catch (err: unknown) {
-    statInfo = `stat failed: ${err instanceof Error ? err.message : String(err)}`;
-  }
-  getLogger().info(
-    `[cliHost] readAll${tag} ${p}: start (${statInfo}, inFlight=${readsInFlight})`,
-  );
-
-  try {
-    const stream = await remoteFs.read(p);
-    const chunks: Uint8Array[] = [];
-    stream.onDidReceiveMessage((d) => chunks.push(d));
-    getLogger().info(
-      `[cliHost] readAll${tag} ${p}: stream open at +${Date.now() - started}ms, ${chunks.length} chunks so far`,
-    );
-    await stream.onEnd;
-    const total = chunks.reduce((n, c) => n + c.byteLength, 0);
-    getLogger().info(
-      `[cliHost] readAll${tag} ${p}: ended at +${Date.now() - started}ms with ${chunks.length} chunks, ${total} bytes`,
-    );
-    return Buffer.concat(chunks);
-  } finally {
-    readsInFlight--;
-  }
+async function readAll(remoteFs: RemoteFs, p: string): Promise<Buffer> {
+  const stream = await remoteFs.read(p);
+  const chunks: Uint8Array[] = [];
+  stream.onDidReceiveMessage((d) => chunks.push(d));
+  await stream.onEnd;
+  return Buffer.concat(chunks);
 }
 
 async function writeAll(

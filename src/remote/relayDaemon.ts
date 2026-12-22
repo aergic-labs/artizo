@@ -89,8 +89,13 @@ export function startRelay(config: RelayConfig): void {
     daemonHash,
   } = config;
 
+  let logDirReady = false;
   const log = (msg: string): void => {
     try {
+      if (!logDirReady) {
+        logDirReady = true;
+        fs.mkdirSync(path.dirname(logFile), { recursive: true });
+      }
       fs.appendFileSync(logFile, `[${new Date().toISOString()}] ${msg}\n`);
     } catch {
       /* logging must never break the relay */
@@ -120,11 +125,16 @@ export function startRelay(config: RelayConfig): void {
     }, idleTimeoutMs);
   };
 
-  // Only the PID file is removed. The meta file must survive idle timeout,
-  // SIGTERM, SIGKILL and reboot so the apex can re-spawn the relay.
+  // Only the PID file is removed, and only if it still belongs to us. When a
+  // replacement relay starts before this one exits, both share `pidFile`, so
+  // an unconditional unlink would delete the new relay's PID file. The meta
+  // file must survive exit/reboot so the apex can re-spawn the relay.
   const cleanup = (): void => {
     try {
-      fs.unlinkSync(pidFile);
+      const owner = fs.readFileSync(pidFile, "utf-8").trim();
+      if (owner === String(process.pid)) {
+        fs.unlinkSync(pidFile);
+      }
     } catch {
       /* already gone */
     }
@@ -137,7 +147,6 @@ export function startRelay(config: RelayConfig): void {
     const connId = ++connCounter;
     const clog = (msg: string): void => log(`[${connId}] ${msg}`);
     clog("connection accepted");
-    consecutiveFailures = 0;
     activeConnections++;
     if (idleTimer) clearTimeout(idleTimer);
 
@@ -149,7 +158,7 @@ export function startRelay(config: RelayConfig): void {
     );
 
     let finished = false;
-    const done = (): void => {
+    const done = (graceful = false): void => {
       if (finished) return;
       finished = true;
       try {
@@ -158,7 +167,11 @@ export function startRelay(config: RelayConfig): void {
         /* already dead */
       }
       try {
-        socket.destroy();
+        if (graceful && !socket.destroyed) {
+          socket.end();
+        } else {
+          socket.destroy();
+        }
       } catch {
         /* already closed */
       }
@@ -166,27 +179,42 @@ export function startRelay(config: RelayConfig): void {
       if (activeConnections <= 0) resetIdleTimer();
     };
 
-    socket.on("close", done);
-    socket.on("error", done);
+    const recordFailure = (reason: string): void => {
+      consecutiveFailures++;
+      log(`${reason} failures=${consecutiveFailures}`);
+      if (consecutiveFailures >= maxFailures) {
+        log("max failures reached, exiting");
+        cleanup();
+        process.exit(1);
+      }
+    };
+
+    socket.on("close", () => done(false));
+    socket.on("error", () => done(false));
 
     child.stdin?.on("error", () => {
       /* client went away */
     });
-    child.on("error", (err) => {
-      log(`child error: ${err.message}`);
-      done();
+    child.stdout?.once("data", () => {
+      consecutiveFailures = 0;
     });
-    child.on("exit", (code) => {
-      if (code !== 0 && code !== null) {
-        consecutiveFailures++;
-        log(`docker exec exit code=${code} failures=${consecutiveFailures}`);
-        if (consecutiveFailures >= maxFailures) {
-          log("max failures reached, exiting");
-          cleanup();
-          process.exit(1);
-        }
+    child.stderr?.on("data", (chunk: Buffer) => {
+      const text = chunk.toString("utf-8").trim();
+      if (text) clog(`docker exec stderr: ${text}`);
+    });
+    child.on("error", (err) => {
+      recordFailure(`child error: ${err.message}`);
+      done(false);
+    });
+    // Wait for "close" (after stdio drains) rather than "exit" so trailing
+    // stdout bytes are not truncated before socket.end().
+    child.on("close", (code) => {
+      if (code === 0) {
+        consecutiveFailures = 0;
+      } else if (code !== null) {
+        recordFailure(`docker exec exit code=${code}`);
       }
-      done();
+      done(code === 0);
     });
 
     if (child.stdin) socket.pipe(child.stdin);
@@ -204,15 +232,12 @@ export function startRelay(config: RelayConfig): void {
   server.listen(port, "127.0.0.1", () => {
     const addr = server.address();
     boundPort = typeof addr === "object" && addr ? addr.port : port;
-    fs.writeFileSync(pidFile, String(process.pid), { mode: 0o600 });
-    try {
-      fs.chmodSync(pidFile, 0o600);
-    } catch {
-      /* best effort */
-    }
+    // Write metaFile atomically BEFORE pidFile so pidFile appearance guarantees
+    // readers (healRelay / resolver) see the new port, never a stale or partial file.
+    const tmpMeta = `${metaFile}.tmp.${process.pid}`;
     try {
       fs.writeFileSync(
-        metaFile,
+        tmpMeta,
         JSON.stringify({
           hostNodePath,
           nodePath,
@@ -226,14 +251,27 @@ export function startRelay(config: RelayConfig): void {
         { mode: 0o600 },
       );
       try {
-        fs.chmodSync(metaFile, 0o600);
+        fs.chmodSync(tmpMeta, 0o600);
       } catch {
         /* best effort */
       }
+      fs.renameSync(tmpMeta, metaFile);
     } catch (err) {
+      try {
+        fs.unlinkSync(tmpMeta);
+      } catch {
+        /* best effort */
+      }
       log(
         `meta write failed: ${err instanceof Error ? err.message : String(err)}`,
       );
+      process.exit(1);
+    }
+    fs.writeFileSync(pidFile, String(process.pid), { mode: 0o600 });
+    try {
+      fs.chmodSync(pidFile, 0o600);
+    } catch {
+      /* best effort */
     }
     log(`listening on 127.0.0.1:${boundPort}`);
     resetIdleTimer();

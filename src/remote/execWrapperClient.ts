@@ -14,6 +14,7 @@
  */
 
 import * as path from "node:path";
+import { randomBytes } from "node:crypto";
 import { PassThrough, Writable, type Readable } from "node:stream";
 import { getLogger } from "../utils/logger";
 import type { ExecServer, SpawnedCommand } from "./execServerBridge";
@@ -86,6 +87,7 @@ export class ExecWrapperClient {
   constructor(
     private readonly proc: SpawnedCommand,
     private readonly log: (msg: string) => void = () => {},
+    private readonly onClose?: () => void,
   ) {
     this.reader = new FrameReader((f) => this.onFrame(f));
     this.proc.stdout.onDidReceiveMessage((d) => this.reader.push(d));
@@ -95,6 +97,10 @@ export class ExecWrapperClient {
     void this.proc.onExit.then((e) =>
       this.closeAll(new Error(`exec wrapper exited (${e.status})`)),
     );
+  }
+
+  isClosed(): boolean {
+    return this.closed;
   }
 
   exec(params: ExecWrapperParams): ExecWrapperHandle {
@@ -176,6 +182,7 @@ export class ExecWrapperClient {
     } catch {
       /* ignore */
     }
+    this.closeAll(new Error("exec wrapper shut down"));
   }
 
   private writeFrame(type: number, id: number, payload: Buffer): void {
@@ -247,6 +254,7 @@ export class ExecWrapperClient {
   private closeAll(err: Error): void {
     if (this.closed) return;
     this.closed = true;
+    this.onClose?.();
     for (const [id, p] of this.pending) {
       p.settled = true;
       p.stdout.end();
@@ -266,16 +274,35 @@ export function setExecWrapperExtensionPath(p: string | undefined): void {
 
 const wrappers = new WeakMap<ExecServer, Promise<ExecWrapperClient | undefined>>();
 
+export interface ExecWrapperHints {
+  envInfo?: { env: Record<string, string>; osPlatform: string };
+  arch?: "x64" | "arm64";
+}
+
 /**
  * Start (or reuse) the exec wrapper for this ExecServer. Returns undefined when
  * the wrapper is unavailable, so callers fall back to `ExecServer.spawn`.
  */
 export function getOrCreateExecWrapper(
   execServer: ExecServer,
+  hints?: ExecWrapperHints,
 ): Promise<ExecWrapperClient | undefined> {
   const cached = wrappers.get(execServer);
   if (cached) return cached;
-  const pending = startExecWrapper(execServer).catch(() => undefined);
+  const evict = () => {
+    if (wrappers.get(execServer) === pending) {
+      wrappers.delete(execServer);
+    }
+  };
+  const pending = startExecWrapper(execServer, _extensionPath ?? "", evict, hints)
+    .then((client) => {
+      if (!client) evict();
+      return client;
+    })
+    .catch(() => {
+      evict();
+      return undefined;
+    });
   wrappers.set(execServer, pending);
   return pending;
 }
@@ -288,18 +315,20 @@ export function getOrCreateExecWrapper(
 export async function startExecWrapper(
   execServer: ExecServer,
   extensionPath: string = _extensionPath ?? "",
+  onClose?: () => void,
+  hints?: ExecWrapperHints,
 ): Promise<ExecWrapperClient | undefined> {
   const spawn = execServer.spawn?.bind(execServer);
   const remoteFs = execServer.fs;
   if (!spawn || !remoteFs || !extensionPath) return undefined;
   const log = (msg: string) => getLogger().info(msg);
 
-  const envInfo = await execServer.env?.();
+  const envInfo = hints?.envInfo ?? (await execServer.env?.());
   const home = envInfo?.env.HOME;
   if (!home) return undefined;
 
   const os = envInfo?.osPlatform === "darwin" ? "darwin" : "linux";
-  const arch = await detectArch(execServer);
+  const arch = hints?.arch ?? (await detectArch(execServer));
   if (!arch) return undefined;
 
   const localPath = path.join(
@@ -321,15 +350,40 @@ export async function startExecWrapper(
 
   const remoteDir = `${home}/.artizo/exec-wrapper`;
   const remotePath = `${remoteDir}/exec-wrapper-${os}-${arch}`;
+  let tmpPath: string | undefined;
   try {
-    await remoteFs.mkdirp(remoteDir);
-    const { stream, done } = await remoteFs.write(remotePath);
-    stream.write(new Uint8Array(bin));
-    stream.end();
-    await done;
-    const chmod = await spawn("chmod", ["+x", remotePath]);
-    await chmod.onExit;
+    let alreadyInstalled = false;
+    try {
+      const st = await remoteFs.stat(remotePath);
+      alreadyInstalled = st.type === 1 && st.size === bin.length;
+    } catch {
+      /* missing */
+    }
+    if (!alreadyInstalled) {
+      await remoteFs.mkdirp(remoteDir);
+      // Stage to a sibling temp file and rename so overwriting a binary
+      // running in another window does not hit ETXTBSY on Linux.
+      tmpPath = `${remotePath}.tmp.${randomBytes(4).toString("hex")}`;
+      const { stream, done } = await remoteFs.write(tmpPath);
+      stream.write(new Uint8Array(bin));
+      stream.end();
+      await done;
+      const chmod = await spawn("chmod", ["+x", tmpPath]);
+      const chmodExit = await chmod.onExit;
+      if (chmodExit.status !== 0) {
+        throw new Error(`chmod +x failed with status ${chmodExit.status}`);
+      }
+      await remoteFs.rename(tmpPath, remotePath);
+      tmpPath = undefined;
+    }
   } catch (err: unknown) {
+    if (tmpPath) {
+      try {
+        await remoteFs.rm(tmpPath);
+      } catch {
+        /* best effort */
+      }
+    }
     log(
       `[exec-wrapper] install failed: ${err instanceof Error ? err.message : String(err)}`,
     );
@@ -339,7 +393,7 @@ export async function startExecWrapper(
   try {
     const child = await spawn(remotePath, []);
     log(`[exec-wrapper] started ${remotePath}`);
-    return new ExecWrapperClient(child, log);
+    return new ExecWrapperClient(child, log, onClose);
   } catch (err: unknown) {
     log(
       `[exec-wrapper] spawn failed: ${err instanceof Error ? err.message : String(err)}`,

@@ -114,7 +114,7 @@ export class PortViewProvider implements vscode.TreeDataProvider<ForwardedPort> 
       showCollapseAll: false,
     });
 
-    context.subscriptions.push(treeView);
+    context.subscriptions.push(treeView, provider);
 
     // Register commands for port actions
     context.subscriptions.push(

@@ -6,10 +6,8 @@
 /** Local TCP bridge that forwards connections to an ExecServer's tcpConnect(). */
 
 import * as net from "node:net";
-import * as fs from "node:fs";
-import * as path from "node:path";
-import * as os from "node:os";
-import { pickFreePort, type TunnelController } from "./sshTunnel";
+import { getLogger } from "../utils/logger";
+import type { TunnelController } from "./sshTunnel";
 
 /** Minimal interface for the ExecServer stream returned by tcpConnect(). */
 interface ExecServerStream {
@@ -68,11 +66,9 @@ export interface RemoteFs {
   readdir(path: string): Promise<Array<{ name: string; type: number }>>;
 }
 
-/** File-based logger for the bridge. */
 function log(msg: string): void {
   try {
-    const logFile = path.join(os.tmpdir(), "artizo-resolver.log");
-    fs.appendFileSync(logFile, `[${new Date().toISOString()}] [Bridge] ${msg}\n`);
+    getLogger().debug(`[Bridge] ${msg}`);
   } catch {
     /* diagnostics only */
   }
@@ -100,7 +96,6 @@ async function startBridge(
   connect: () => Promise<{ stream: ExecServerStream; done: Promise<void> }>,
 ): Promise<TunnelController> {
   log(`starting bridge to ${label}`);
-  const localPort = await pickFreePort();
   const connections = new Set<net.Socket>();
   let connId = 0;
 
@@ -110,31 +105,51 @@ async function startBridge(
     const id = ++connId;
     connections.add(localSocket);
 
+    // Attach close/error before connect() resolves so an early socket error
+    // cannot crash the extension host and an early close tears down the stream.
+    let closedEarly = false;
+    let remoteStream: ExecServerStream | undefined;
+    const cleanupLocal = () => {
+      closedEarly = true;
+      connections.delete(localSocket);
+      if (remoteStream) {
+        try { remoteStream.end(); } catch { /* best effort */ }
+      }
+    };
+    localSocket.on("close", cleanupLocal);
+    localSocket.on("error", cleanupLocal);
+
     connect()
       .then(({ stream, done }: { stream: ExecServerStream; done: Promise<void> }) => {
+        if (closedEarly || localSocket.destroyed) {
+          try { stream.end(); } catch { /* best effort */ }
+          return;
+        }
+        remoteStream = stream;
+
         // local -> remote
         localSocket.on("data", (chunk: Buffer) => {
-          stream.write(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+          try {
+            stream.write(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+          } catch {
+            localSocket.destroy();
+          }
+        });
+        localSocket.on("end", () => {
+          try { stream.end(); } catch { /* best effort */ }
         });
         // remote -> local
         stream.onDidReceiveMessage((data: Uint8Array) => {
-          localSocket.write(Buffer.from(data.buffer, data.byteOffset, data.byteLength));
-        });
-        // cleanup
-        localSocket.on("close", () => {
-          try { stream.end(); } catch { /* best effort */ }
-          connections.delete(localSocket);
-        });
-        localSocket.on("error", () => {
-          try { stream.end(); } catch { /* best effort */ }
-          connections.delete(localSocket);
+          if (!localSocket.destroyed) {
+            localSocket.write(Buffer.from(data.buffer, data.byteOffset, data.byteLength));
+          }
         });
         // Resume now that listeners are attached. With pauseOnConnect, the
         // socket was paused since accept. Resuming before the "data" listener
         // exists would discard any data the client already sent.
         localSocket.resume();
         done.then(() => {
-          localSocket.destroy();
+          if (!localSocket.destroyed) localSocket.end();
           connections.delete(localSocket);
         }).catch((err: unknown) => {
           log(`conn ${id}: remote stream error: ${err instanceof Error ? err.message : String(err)}`);
@@ -150,10 +165,17 @@ async function startBridge(
   });
 
   await new Promise<void>((resolve, reject) => {
-    server.listen(localPort, "127.0.0.1", () => resolve());
-    server.once("error", reject);
+    const onStartupError = (err: Error) => reject(err);
+    server.once("error", onStartupError);
+    server.listen(0, "127.0.0.1", () => {
+      server.removeListener("error", onStartupError);
+      server.on("error", (err) => log(`server error: ${err.message}`));
+      resolve();
+    });
   });
 
+  const addr = server.address();
+  const localPort = typeof addr === "object" && addr ? addr.port : 0;
   log(`listening on 127.0.0.1:${localPort}`);
 
   let stopped = false;

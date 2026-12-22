@@ -14,7 +14,6 @@ vi.mock("vscode", () => ({
 }));
 
 import {
-  probeRelaySocket,
   healRelay,
   type HealParams,
 } from "../../src/remote/relayHeal";
@@ -194,32 +193,6 @@ function metaJson(
     ...overrides,
   });
 }
-
-describe("probeRelaySocket", () => {
-  beforeEach(() => {
-    vi.useRealTimers();
-  });
-
-  it("returns true when tcpConnect succeeds", async () => {
-    const server = makeFakeExecServer({ tcpConnectImpl: async () => {} });
-    const result = await probeRelaySocket(server, 12345, () => {}, 1000);
-    expect(result).toBe(true);
-  });
-
-  it("returns false when tcpConnect throws", async () => {
-    const server = makeFakeExecServer();
-    const result = await probeRelaySocket(server, 12345, () => {}, 1000);
-    expect(result).toBe(false);
-  });
-
-  it("returns false on timeout", async () => {
-    const server = makeFakeExecServer({
-      tcpConnectImpl: () => new Promise(() => {}), // never resolves
-    });
-    const result = await probeRelaySocket(server, 12345, () => {}, 50);
-    expect(result).toBe(false);
-  });
-});
 
 describe("healRelay", () => {
   it("returns container-missing with friendly name when docker inspect says not running", async () => {

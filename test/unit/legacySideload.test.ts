@@ -95,4 +95,28 @@ describe("entryRanges", () => {
     const text = indexText([entry("other.ext", "other.ext-1.0.0")]);
     expect(entryRanges(text, FOLDER, EXT_ID)).toEqual([]);
   });
+
+  it("removes two adjacent matching entries at the end without corrupting JSON", () => {
+    const text = indexText([
+      entry("other.ext", "other.ext-1.0.0"),
+      entry(EXT_ID, FOLDER),
+      entry(EXT_ID, FOLDER),
+    ]);
+    const out = apply(text, entryRanges(text, FOLDER, EXT_ID));
+    expect(() => JSON.parse(out)).not.toThrow();
+    const parsed = JSON.parse(out) as Array<{ identifier: { id: string } }>;
+    expect(parsed.map((e) => e.identifier.id)).toEqual(["other.ext"]);
+  });
+
+  it("does not strip a non-sideloaded install of the same extension id in another folder", () => {
+    const text = indexText([
+      entry(EXT_ID, "aergic.artizo-kiro-0.11.8"),
+      entry(EXT_ID, FOLDER),
+    ]);
+    const out = apply(text, entryRanges(text, FOLDER, EXT_ID));
+    const parsed = JSON.parse(out) as Array<{ relativeLocation: string }>;
+    expect(parsed.map((e) => e.relativeLocation)).toEqual([
+      "aergic.artizo-kiro-0.11.8",
+    ]);
+  });
 });

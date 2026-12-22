@@ -15,7 +15,9 @@ export function normalizeContainerHost(
   host: string | undefined,
 ): string | undefined {
   if (!host) return undefined;
-  const normalized = host.trim().toLowerCase();
+  const trimmed = host.trim();
+  if (!trimmed) return undefined;
+  const normalized = trimmed.toLowerCase();
   if (
     normalized === "localhost" ||
     normalized === "127.0.0.1" ||
@@ -24,5 +26,5 @@ export function normalizeContainerHost(
   ) {
     return undefined;
   }
-  return host;
+  return trimmed;
 }

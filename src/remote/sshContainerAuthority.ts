@@ -8,15 +8,8 @@
  *
  * Both `reopenInContainer` (artizo-container scheme) and `attachToContainer`
  * (attached-container scheme) need the same treatment when the extension is
- * running UI-side on an SSH host: chain the parent SSH authority so the
- * resolver gets the parent's ExecServer.
- *
- * Two relay modes:
- * - `start` (default): start the relay here, then emit the authority. Used by
- *   workflows that already resolved the container in this window (attach, open
- *   folder, clone in volume).
- * - `defer`: emit the authority only. The resolver runs the launch and starts
- *   the relay once it knows the container. Used by reopen/rebuild.
+ * running UI-side on an SSH host: start the SSH-host relay, then chain the
+ * parent SSH authority so the resolver gets the parent's ExecServer.
  */
 
 import { buildRemoteAuthority } from "../utils/uriUtils";
@@ -130,7 +123,6 @@ export async function buildContainerAuthority(params: {
   containerId?: string;
   containerPort?: number;
   installPath?: string;
-  connectionToken?: string;
   workspaceFolder: string;
   workspacePath: string;
   dockerPath: string;
@@ -155,7 +147,10 @@ export async function buildContainerAuthority(params: {
     productInfo,
   } = params;
 
-  const isRemoteSsh = tier === ExecutionTier.RemoteSSH && owner === "ui";
+  const isRemoteSsh =
+    (tier === ExecutionTier.RemoteSSH ||
+      tier === ExecutionTier.RemoteSSHDevContainer) &&
+    owner === "ui";
   if (!isRemoteSsh) {
     return buildRemoteAuthority(scheme, id);
   }
@@ -171,6 +166,7 @@ export async function buildContainerAuthority(params: {
   const identity: StableWorkspaceIdentity = {
     hostWorkspacePath: workspaceFolder,
     workspacePath,
+    ...(scheme === "attached-container" && containerId ? { containerId } : {}),
   };
 
   if (!execServer || !productInfo) {
@@ -194,14 +190,14 @@ export async function buildContainerAuthority(params: {
     ui,
   });
 
-  // Stable fields only: the parent authority, plus the two paths the relay
-  // keys on. The relay discovers the container, port and token per connection,
-  // so nothing volatile belongs in the authority.
+  // Stable fields only: the parent authority, plus the paths (and containerId
+  // for attached-container) the relay keys on.
   const payload = {
     v: 1,
     via: ssh,
     hostWorkspacePath: workspaceFolder,
     workspacePath,
+    ...(scheme === "attached-container" ? { containerId } : {}),
   };
 
   // Encode the JSON payload as the authority id and chain the parent SSH

@@ -23,6 +23,18 @@
 - The sidebar lists `"host:port"` entries and writes spec-valid entries, with the label in `portsAttributes` instead of an invalid object entry.
 - Devcontainer features and the feature lockfile stage on the SSH host instead of the apex, so `features` work in remote windows.
 - Compose services with a `build:` block resolve their Dockerfile on the SSH host instead of the apex, so Compose builds work from a Windows apex.
+- A failed server install rejects instead of hanging: the bootstrap waited only for `close`, so an ExecServer transport that died mid-upload left "Ensuring server is installed..." on screen forever with the window still on the SSH authority.
+- Server tarball validation no longer blocks the extension host: the 90MB gunzip and tar walk ran synchronously, stalling every other extension and the parent remote's keepalive for ~20s on Windows. Decompression is off-thread and the scan yields between slices.
+- The VSIX no longer ships the repo's `.vscode/` settings or `.github/` workflows.
+- The server install logs each phase (probe, busybox, download, checksum, validate, stream and extract, finalize) to both the Output channel and the build log terminal instead of sitting on "Ensuring server is installed..." for the whole upload.
+- The SSH-host relay is replaced when the container changes: after a rebuild the old relay was reused, pointed the new container window at the previous container, and the window ended up on "Disconnected from Dev Container".
+- Relay daemon fixes: create the log directory before writing `relay.log`, stop the previous relay before replacing it, guard PID-file cleanup so an exiting old relay cannot delete the new relay's PID file, and capture launcher and `docker exec` stderr.
+- Port setup in a devcontainer-over-SSH window now unwraps the chained proxy authority to `hostWorkspacePath` instead of querying Docker with the raw JSON payload, and `findContainerByLabel` stops on the first matching label instead of running all four `docker ps` queries.
+- Reconnecting to a remote SSH host skips re-uploading the Go exec wrapper when the binary already matches, stages new uploads via temp file + rename so concurrent windows don't hit `ETXTBSY`, and drains stdout/stderr before exit so output isn't truncated.
+- Remote ExecServer failures no longer silently fall back to the local host or leak debug log files into the system temp directory, and host probes are cached per connection.
+- Relay startup and heal stage `relay.cjs` and metadata atomically, avoid killing recycled PIDs, key attached-container relays by container ID, and return an error instead of bridging to a dead port when heal fails.
+- Plain `ssh-remote+user@host` authorities no longer split on `@`, remote devcontainer attaches/reopens stay on the parent SSH host, WSL flags are disabled when driving a remote ExecServer, and `remoteUser` is preserved in attach configs.
+- Fixed port-forwarder, sidebar view, and config-edit races/leaks, plus `extensions.json` cleanup when retiring a legacy sideload.
 
 ## [0.11.9] - 2026-12-22
 
@@ -39,15 +51,8 @@
 
 ### Fixed
 
-<<<<<<< HEAD
 - Extension installs now pick the newest stable Open VSX version compatible with the IDE's VS Code engine version instead of blindly installing the latest pre-release or incompatible version (#28).
 - Copying an already-installed extension from the host now uses the local extension's `package.json` version and platform instead of stamping the registry's latest version onto it (#28).
-=======
-- `forwardPorts` entries of the form `"host:port"` forward to that host inside the container instead of `127.0.0.1`, so Compose service names work. Loopback aliases (`localhost`, `127.0.0.1`) are treated as the bare port.
-- The sidebar lists `"host:port"` entries and writes spec-valid entries, with the label in `portsAttributes` instead of an invalid object entry.
-- Devcontainer features and the feature lockfile stage on the SSH host instead of the apex, so `features` work in remote windows.
-- Compose services with a `build:` block resolve their Dockerfile on the SSH host instead of the apex, so Compose builds work from a Windows apex.
->>>>>>> c489d89 (docs(changelog): drop the stale shared-relay-path bullet)
 
 ## [0.11.8] - 2026-12-15
 

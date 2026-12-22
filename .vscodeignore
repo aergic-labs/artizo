@@ -29,6 +29,8 @@ coverage/**
 coverage-run.log
 .git/**
 .gitignore
+.vscode/**
+.github/**
 resources/.gitkeep
 
 # Node modules (CLI is copied to dist/ during build)

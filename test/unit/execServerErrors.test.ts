@@ -28,13 +28,21 @@ describe("isUnsupportedExecServerError", () => {
     expect(isUnsupportedExecServerError(new Error("not supported"))).toBe(true);
   });
 
-  it("does not match unrelated errors", () => {
+  it("does not match unrelated errors or OS ENOTSUP/EOPNOTSUPP", () => {
     expect(isUnsupportedExecServerError(new Error("ENOENT: no such file"))).toBe(
       false,
     );
     expect(isUnsupportedExecServerError(new Error("permission denied"))).toBe(
       false,
     );
+    expect(
+      isUnsupportedExecServerError(
+        new Error("ENOTSUP: operation not supported on socket"),
+      ),
+    ).toBe(false);
+    expect(
+      isUnsupportedExecServerError(new Error("EOPNOTSUPP: operation not supported")),
+    ).toBe(false);
     expect(isUnsupportedExecServerError("plain string")).toBe(false);
   });
 });
