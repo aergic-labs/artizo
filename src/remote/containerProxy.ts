@@ -18,8 +18,9 @@
  * file and reaches it with `tcpConnect("127.0.0.1", port)`.
  *
  * Lifecycle:
- * - PID file at `/tmp/.artizo/relays/<hash>.pid` for stale detection.
- * - Meta file at `/tmp/.artizo/relays/<hash>.meta.json` for the apex heal path.
+ * - Private per-user dir `/tmp/artizo-<uid>` (0700, owner verified).
+ * - PID file at `/tmp/artizo-<uid>/<hash>.pid` (0600) for stale detection.
+ * - Meta file at `/tmp/artizo-<uid>/<hash>.meta.json` (0600) for the apex heal path.
  * - Idle timeout: exits after 30 min with no connections.
  * - Container-down: exits after 5 consecutive `docker exec` failures.
  */
@@ -65,21 +66,97 @@ function identityHash(identity: StableWorkspaceIdentity): string {
     .slice(0, 16);
 }
 
-/**
- * Fixed POSIX base for relay files. Must be identical on the SSH host and the
- * apex: the apex reads the meta file and connects to the port, so it cannot
- * depend on either machine's home directory.
- */
-const RELAY_DIR = "/tmp/.artizo/relays";
+/** Private per-user base directory for relay files on the SSH host. */
+export function relayBaseDir(uid: number): string {
+  return `/tmp/artizo-${uid}`;
+}
+
+/** Bundled relay daemon path inside the per-user relay directory. */
+export function relayScriptPath(uid: number): string {
+  return path.posix.join(relayBaseDir(uid), "relay.cjs");
+}
+
+/** Fallback relay log path inside the per-user relay directory. */
+export function relayLogPath(uid: number): string {
+  return path.posix.join(relayBaseDir(uid), "relay.log");
+}
 
 /** Heal-info file the relay writes, keyed by the same stable hash. */
-export function stableMetaPath(identity: StableWorkspaceIdentity): string {
-  return path.posix.join(RELAY_DIR, `${identityHash(identity)}.meta.json`);
+export function stableMetaPath(
+  identity: StableWorkspaceIdentity,
+  uid: number,
+): string {
+  return path.posix.join(
+    relayBaseDir(uid),
+    `${identityHash(identity)}.meta.json`,
+  );
 }
 
 /** PID file the relay writes, keyed by the same stable hash. */
-export function stablePidPath(identity: StableWorkspaceIdentity): string {
-  return path.posix.join(RELAY_DIR, `${identityHash(identity)}.pid`);
+export function stablePidPath(
+  identity: StableWorkspaceIdentity,
+  uid: number,
+): string {
+  return path.posix.join(relayBaseDir(uid), `${identityHash(identity)}.pid`);
+}
+
+function shQuote(s: string): string {
+  return `'${s.replace(/'/g, "'\\''")}'`;
+}
+
+/** Run a short command on the SSH host via ExecServer.spawn; capture stdout. */
+async function execCapture(
+  execServer: ExecServer,
+  command: string,
+  args: string[],
+): Promise<{ stdout: string; status: number }> {
+  const spawn = execServer.spawn?.bind(execServer);
+  if (!spawn) return { stdout: "", status: -1 };
+  const spawned = await spawn(command, args);
+  const chunks: Uint8Array[] = [];
+  spawned.stdout.onDidReceiveMessage((d) => chunks.push(d));
+  spawned.stderr.onDidReceiveMessage(() => {});
+  const exit = await spawned.onExit;
+  return {
+    stdout: Buffer.concat(chunks).toString("utf-8"),
+    status: exit.status,
+  };
+}
+
+/** Remote user id on the SSH host; relay files live in /tmp/artizo-<uid>. */
+export async function remoteUid(
+  execServer: ExecServer,
+): Promise<number | undefined> {
+  try {
+    const r = await execCapture(execServer, "id", ["-u"]);
+    if (r.status !== 0) return undefined;
+    const uid = parseInt(r.stdout.trim(), 10);
+    return Number.isInteger(uid) && uid >= 0 ? uid : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Create the per-user relay directory on the SSH host if needed and verify it
+ * is a real 0700 directory owned by the remote user.
+ */
+export async function ensureRemoteRelayDir(
+  execServer: ExecServer,
+  dir: string,
+): Promise<void> {
+  const script = [
+    `d=${shQuote(dir)}`,
+    `mkdir -p -m 700 "$d" || exit 1`,
+    `[ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ] || exit 1`,
+    `[ "$(ls -ld "$d" | cut -c1-10)" = "drwx------" ] || exit 1`,
+  ].join("\n");
+  const r = await execCapture(execServer, "sh", ["-c", script]);
+  if (r.status !== 0) {
+    throw new Error(
+      `Relay dir ${dir} is not a private 0700 directory owned by the remote user`,
+    );
+  }
 }
 
 /** Result of starting the relay daemon. */
@@ -121,9 +198,9 @@ export interface RelayMeta {
 /**
  * Start the relay daemon on the SSH host through the ExecServer.
  *
- * Writes the bundled relay script to `/tmp/artizo-relay.cjs`, spawns it with
- * the SSH host's node, waits for the meta file to report a port, and returns
- * the port plus the meta and pid paths.
+ * Writes the bundled relay script to `/tmp/artizo-<uid>/relay.cjs`, spawns it
+ * with the SSH host's node, waits for the meta file to report a port, and
+ * returns the port plus the meta and pid paths.
  *
  * The daemon writes `{nodePath, installPath, dockerPath, port, daemonHash,
  * logFile, containerId, containerPort}` to its meta file so the apex-side
@@ -178,8 +255,13 @@ export async function startRelayDaemon(params: {
     throw new Error("ExecServer is missing fs or spawn; cannot start relay");
   }
 
-  const metaFile = stableMetaPath(identity);
-  const pidFile = stablePidPath(identity);
+  const uid = await remoteUid(execServer);
+  if (uid === undefined) {
+    throw new Error("Could not determine remote uid; cannot start relay");
+  }
+
+  const metaFile = stableMetaPath(identity, uid);
+  const pidFile = stablePidPath(identity, uid);
 
   const daemonSource = await readLocalDaemon(params.relayScriptPath);
   const daemonHash = createHash("sha256")
@@ -205,11 +287,16 @@ export async function startRelayDaemon(params: {
     );
   }
 
+  const scriptPath = params.relayScriptTargetPath ?? relayScriptPath(uid);
+  await ensureRemoteRelayDir(execServer, relayBaseDir(uid));
+  if (path.posix.dirname(scriptPath) !== relayBaseDir(uid)) {
+    await ensureRemoteRelayDir(execServer, path.posix.dirname(scriptPath));
+  }
+
   await rmQuiet(remoteFs, metaFile);
   await rmQuiet(remoteFs, pidFile);
+  await rmQuiet(remoteFs, scriptPath);
 
-  const scriptPath = params.relayScriptTargetPath ?? "/tmp/artizo-relay.cjs";
-  await remoteFs.mkdirp(path.posix.dirname(scriptPath));
   const writer = await remoteFs.write(scriptPath);
   writer.stream.write(new Uint8Array(daemonSource));
   writer.stream.end();
@@ -264,21 +351,29 @@ async function readLocalDaemon(override?: string): Promise<Buffer> {
 }
 
 /**
- * Read and parse the relay's meta file. Returns undefined when the file is
- * missing or unparseable.
+ * Read and parse the relay's meta file after verifying the directory is a
+ * plain 0700 dir owned by the remote user and the meta file is a plain 0600
+ * file owned by them. Returns undefined when missing, unowned, or unparseable.
  */
 export async function readRelayMeta(
   execServer: ExecServer,
   metaFile: string,
 ): Promise<RelayMeta | undefined> {
-  const remoteFs = execServer.fs;
-  if (!remoteFs) return undefined;
+  if (typeof execServer.spawn !== "function") return undefined;
+  const dir = path.posix.dirname(metaFile);
+  const check = [
+    `d=${shQuote(dir)}`,
+    `f=${shQuote(metaFile)}`,
+    `[ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ] || exit 1`,
+    `[ "$(ls -ld "$d" | cut -c1-10)" = "drwx------" ] || exit 1`,
+    `[ -f "$f" ] && [ ! -L "$f" ] && [ -O "$f" ] || exit 1`,
+    `[ "$(ls -l "$f" | cut -c1-10)" = "-rw-------" ] || exit 1`,
+    `cat "$f"`,
+  ].join("\n");
   try {
-    const stream = await remoteFs.read(metaFile);
-    const chunks: Uint8Array[] = [];
-    stream.onDidReceiveMessage((d) => chunks.push(d));
-    await stream.onEnd;
-    return JSON.parse(Buffer.concat(chunks).toString("utf-8")) as RelayMeta;
+    const r = await execCapture(execServer, "sh", ["-c", check]);
+    if (r.status !== 0 || !r.stdout.trim()) return undefined;
+    return JSON.parse(r.stdout) as RelayMeta;
   } catch {
     return undefined;
   }

@@ -49,6 +49,29 @@ export interface RelayConfig {
 const PORT_PLACEHOLDER = "__ARTIZO_PORT__";
 const INNER_TEMPLATE = `const n=require("net"),c=n.createConnection(${PORT_PLACEHOLDER},"127.0.0.1",()=>{process.stdin.pipe(c);c.pipe(process.stdout);process.stdin.resume()});c.on("error",()=>process.exit(1));c.on("close",()=>process.exit(0));process.stdin.on("close",()=>process.exit(0))`;
 
+/**
+ * Create the relay directory if needed, and refuse one that is not a real
+ * 0700 directory owned by this user.
+ */
+export function ensureRelayDir(dir: string): void {
+  try {
+    fs.mkdirSync(dir, { mode: 0o700 });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+  }
+  const st = fs.lstatSync(dir);
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`Relay dir ${dir} is not a directory`);
+  }
+  if (process.platform === "win32") return;
+  if ((st.mode & 0o777) !== 0o700) {
+    throw new Error(`Relay dir ${dir} must be mode 0700`);
+  }
+  if (typeof process.getuid === "function" && st.uid !== process.getuid()) {
+    throw new Error(`Relay dir ${dir} is owned by another user`);
+  }
+}
+
 export function startRelay(config: RelayConfig): void {
   const {
     containerId,
@@ -81,9 +104,9 @@ export function startRelay(config: RelayConfig): void {
   process.title = "artizo-remote-ssh-helper";
 
   // Both launchers (extension and heal) point us at
-  // /tmp/.artizo/relays/<hash>.{pid,meta.json}, which no one else creates.
-  // Fail here, before listening, rather than losing the writes later.
-  fs.mkdirSync(path.dirname(metaFile), { recursive: true });
+  // /tmp/artizo-<uid>/<hash>.{pid,meta.json}. Verify the directory is a real
+  // 0700 dir owned by this user before listening or writing files.
+  ensureRelayDir(path.dirname(metaFile));
 
   let consecutiveFailures = 0;
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -181,7 +204,12 @@ export function startRelay(config: RelayConfig): void {
   server.listen(port, "127.0.0.1", () => {
     const addr = server.address();
     boundPort = typeof addr === "object" && addr ? addr.port : port;
-    fs.writeFileSync(pidFile, String(process.pid));
+    fs.writeFileSync(pidFile, String(process.pid), { mode: 0o600 });
+    try {
+      fs.chmodSync(pidFile, 0o600);
+    } catch {
+      /* best effort */
+    }
     try {
       fs.writeFileSync(
         metaFile,
@@ -195,7 +223,13 @@ export function startRelay(config: RelayConfig): void {
           daemonHash,
           logFile,
         }),
+        { mode: 0o600 },
       );
+      try {
+        fs.chmodSync(metaFile, 0o600);
+      } catch {
+        /* best effort */
+      }
     } catch (err) {
       log(
         `meta write failed: ${err instanceof Error ? err.message : String(err)}`,

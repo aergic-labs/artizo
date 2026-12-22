@@ -885,17 +885,31 @@ describe("RemoteAuthorityResolver - devcontainer-over-SSH proxy path", () => {
         }
         throw new Error("ECONNREFUSED");
       }),
-      spawn: vi.fn(async () => ({
-        stdin: { write: vi.fn(), end: vi.fn() },
-        stdout: {
-          onDidReceiveMessage: (cb: (d: Uint8Array) => void) => {
-            cb(new Uint8Array(Buffer.from(`${TOKEN}\n`)));
+      spawn: vi.fn(async (cmd: string, args: string[]) => {
+        let out = `${TOKEN}\n`;
+        let status = 0;
+        if (cmd === "id" && args[0] === "-u") {
+          out = "1000\n";
+        } else if (cmd === "sh" && args[0] === "-c" && (args[1] ?? "").includes('cat "$f"')) {
+          if (state.meta === undefined) {
+            out = "";
+            status = 1;
+          } else {
+            out = state.meta;
+          }
+        }
+        return {
+          stdin: { write: vi.fn(), end: vi.fn() },
+          stdout: {
+            onDidReceiveMessage: (cb: (d: Uint8Array) => void) => {
+              if (out) cb(new Uint8Array(Buffer.from(out)));
+            },
+            onEnd: Promise.resolve(),
           },
-          onEnd: Promise.resolve(),
-        },
-        stderr: { onDidReceiveMessage: vi.fn(), onEnd: Promise.resolve() },
-        onExit: Promise.resolve({ status: 0 }),
-      })),
+          stderr: { onDidReceiveMessage: vi.fn(), onEnd: Promise.resolve() },
+          onExit: Promise.resolve({ status }),
+        };
+      }),
       fs: {
         mkdirp: vi.fn(async () => {}),
         write: vi.fn(async () => ({

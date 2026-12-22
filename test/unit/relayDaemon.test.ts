@@ -13,6 +13,13 @@ const { mockSpawn, mockCreateServer, mockFs } = vi.hoisted(() => ({
     writeFileSync: vi.fn(),
     unlinkSync: vi.fn(),
     mkdirSync: vi.fn(),
+    chmodSync: vi.fn(),
+    lstatSync: vi.fn(() => ({
+      isSymbolicLink: (): boolean => false,
+      isDirectory: (): boolean => true,
+      mode: 0o40700,
+      uid: typeof process.getuid === "function" ? process.getuid() : 0,
+    })),
   },
 }));
 vi.mock("node:child_process", () => ({ spawn: mockSpawn }));
@@ -20,6 +27,7 @@ vi.mock("node:net", () => ({ createServer: mockCreateServer }));
 vi.mock("node:fs", () => mockFs);
 
 import {
+  ensureRelayDir,
   launchDetachedDaemon,
   RELAY_DAEMON_ENV,
   startRelay,
@@ -33,12 +41,12 @@ function makeConfig(): RelayConfig {
     nodePath: "/tmp/.trae-server/node",
     dockerPath: "docker",
     port: 0,
-    pidFile: "/tmp/.artizo/relays/x.pid",
-    metaFile: "/tmp/.artizo/relays/x.meta.json",
+    pidFile: "/tmp/artizo-1000/x.pid",
+    metaFile: "/tmp/artizo-1000/x.meta.json",
     hostNodePath: "/home/dev/.kiro-server/bin/abc/node",
     idleTimeoutMs: 60_000,
     maxFailures: 5,
-    logFile: "/tmp/relay.log",
+    logFile: "/tmp/artizo-1000/relay.log",
     spawnedBy: "extension",
     daemonHash: "abc",
   };
@@ -78,8 +86,8 @@ describe("relayDaemon", () => {
           expect.any(Function),
         );
         expect(mockFs.mkdirSync).toHaveBeenCalledWith(
-          "/tmp/.artizo/relays",
-          { recursive: true },
+          "/tmp/artizo-1000",
+          { mode: 0o700 },
         );
         expect(server.listen).toHaveBeenCalledWith(
           0,
@@ -90,11 +98,13 @@ describe("relayDaemon", () => {
         expect(mockFs.writeFileSync).toHaveBeenCalledWith(
           cfg.pidFile,
           expect.any(String),
+          { mode: 0o600 },
         );
         const metaCall = mockFs.writeFileSync.mock.calls.find(
           (c) => c[0] === cfg.metaFile,
         );
         expect(metaCall).toBeDefined();
+        expect(metaCall![2]).toEqual({ mode: 0o600 });
         expect(JSON.parse(metaCall![1] as string)).toMatchObject({
           hostNodePath: cfg.hostNodePath,
           nodePath: cfg.nodePath,
@@ -132,6 +142,32 @@ describe("relayDaemon", () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+  });
+
+  describe("ensureRelayDir", () => {
+    it("refuses a symlink relay dir", () => {
+      mockFs.lstatSync.mockReturnValueOnce({
+        isSymbolicLink: () => true,
+        isDirectory: () => false,
+        mode: 0o120777,
+        uid: 1000,
+      });
+      expect(() => ensureRelayDir("/tmp/artizo-1000")).toThrow(
+        /not a directory/,
+      );
+    });
+
+    it("refuses a non-directory relay path", () => {
+      mockFs.lstatSync.mockReturnValueOnce({
+        isSymbolicLink: () => false,
+        isDirectory: () => false,
+        mode: 0o100600,
+        uid: 1000,
+      });
+      expect(() => ensureRelayDir("/tmp/artizo-1000")).toThrow(
+        /not a directory/,
+      );
     });
   });
 

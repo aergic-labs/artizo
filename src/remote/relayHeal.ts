@@ -23,6 +23,9 @@ import { getDockerPath } from "../docker/execPolicy.js";
 import {
   stableMetaPath,
   stablePidPath,
+  relayScriptPath,
+  relayLogPath,
+  remoteUid,
   readRelayMeta,
   IDLE_TIMEOUT_MS,
   MAX_CONSECUTIVE_FAILURES,
@@ -43,11 +46,6 @@ export interface HealParams {
 }
 
 type LogFn = (msg: string) => void;
-
-const REMOTE_TMP = "/tmp";
-
-/** Where the extension copies the relay daemon on the SSH host. */
-const REMOTE_SCRIPT_PATH = `${REMOTE_TMP}/artizo-relay.cjs`;
 
 /** Run a command on the SSH host via ExecServer spawn; capture stdout. */
 async function remoteExec(
@@ -123,8 +121,6 @@ export async function healRelay(
   log: LogFn,
 ): Promise<HealResult> {
   const { identity, metaFileTimeoutMs = 10_000 } = params;
-  const metaFile = stableMetaPath(identity);
-  const pidFile = stablePidPath(identity);
 
   if (typeof execServer.spawn !== "function" || !execServer.fs) {
     return {
@@ -132,6 +128,17 @@ export async function healRelay(
       message: "ExecServer has no spawn/fs; cannot heal relay",
     };
   }
+
+  const uid = await remoteUid(execServer);
+  if (uid === undefined) {
+    return {
+      kind: "error",
+      message: "Could not determine remote uid; cannot heal relay",
+    };
+  }
+  const metaFile = stableMetaPath(identity, uid);
+  const pidFile = stablePidPath(identity, uid);
+  const scriptPath = relayScriptPath(uid);
 
   // 1. Read the heal info the relay wrote at startup.
   const relayMeta = await readRelayMeta(execServer, metaFile);
@@ -141,6 +148,7 @@ export async function healRelay(
   if (
     typeof relayMeta.hostNodePath !== "string" ||
     !relayMeta.hostNodePath.trim() ||
+    !relayMeta.hostNodePath.trim().startsWith("/") ||
     typeof relayMeta.nodePath !== "string" ||
     !relayMeta.nodePath.trim() ||
     typeof relayMeta.containerId !== "string" ||
@@ -186,7 +194,7 @@ export async function healRelay(
     hostNodePath: relayMeta.hostNodePath,
     idleTimeoutMs: IDLE_TIMEOUT_MS,
     maxFailures: MAX_CONSECUTIVE_FAILURES,
-    logFile: relayMeta.logFile ?? `${REMOTE_TMP}/artizo-relay.log`,
+    logFile: relayMeta.logFile ?? relayLogPath(uid),
     spawnedBy: "heal",
     daemonHash: relayMeta.daemonHash ?? "",
   };
@@ -199,7 +207,7 @@ export async function healRelay(
   }
 
   const spawned = await execServer.spawn(relayMeta.hostNodePath, [
-    REMOTE_SCRIPT_PATH,
+    scriptPath,
     JSON.stringify(config),
   ]);
   spawned.stdout.onDidReceiveMessage(() => {});

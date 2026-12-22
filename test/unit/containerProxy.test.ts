@@ -21,6 +21,9 @@ vi.mock("vscode", () => ({
 }));
 
 import {
+  relayBaseDir,
+  relayScriptPath,
+  readRelayMeta,
   stableMetaPath,
   stablePidPath,
   startRelayDaemon,
@@ -34,12 +37,31 @@ interface FakeExecServer extends ExecServer {
   spawnCalls: Array<{ cmd: string; args: string[] }>;
 }
 
+const TEST_UID = 1000;
+
 function makeFakeExecServer(opts: {
   live?: boolean;
+  uid?: number;
+  dirOk?: boolean;
+  metaOk?: boolean;
   onSpawn?: (cmd: string, args: string[], files: Map<string, string>) => void;
 } = {}): FakeExecServer {
   const files = new Map<string, string>();
   const spawnCalls: Array<{ cmd: string; args: string[] }> = [];
+  const uid = opts.uid ?? TEST_UID;
+  const dirOk = opts.dirOk ?? true;
+  const metaOk = opts.metaOk ?? true;
+  const makeStreamResult = (out: string, status: number) => ({
+    stdin: { write: vi.fn(), end: vi.fn() },
+    stdout: {
+      onDidReceiveMessage: (cb: (d: Uint8Array) => void) => {
+        if (out) cb(new Uint8Array(Buffer.from(out, "utf-8")));
+      },
+      onEnd: Promise.resolve(),
+    },
+    stderr: { onDidReceiveMessage: vi.fn(), onEnd: Promise.resolve() },
+    onExit: Promise.resolve({ status }),
+  });
   const server: FakeExecServer = {
     files,
     spawnCalls,
@@ -97,6 +119,24 @@ function makeFakeExecServer(opts: {
       readdir: vi.fn(async () => []),
     },
     spawn: vi.fn(async (cmd: string, args: string[]) => {
+      if (cmd === "id" && args[0] === "-u") {
+        return makeStreamResult(`${uid}\n`, 0);
+      }
+      if (cmd === "sh" && args[0] === "-c") {
+        const script = args[1] ?? "";
+        if (script.includes("mkdir -p -m 700")) {
+          return makeStreamResult("", dirOk ? 0 : 1);
+        }
+        if (script.includes('cat "$f"')) {
+          if (!metaOk) return makeStreamResult("", 1);
+          const m = script.match(/f='([^']+)'/);
+          const p = m?.[1];
+          if (p && files.has(p)) {
+            return makeStreamResult(files.get(p)!, 0);
+          }
+          return makeStreamResult("", 1);
+        }
+      }
       spawnCalls.push({ cmd, args });
       opts.onSpawn?.(cmd, args, files);
       return {
@@ -156,7 +196,7 @@ describe("containerProxy", () => {
 
     it("spawns the relay through the ExecServer and returns the port", async () => {
       const identity = makeIdentity("/workspaces/abc123");
-      const metaFile = stableMetaPath(identity);
+      const metaFile = stableMetaPath(identity, TEST_UID);
       const execServer = makeFakeExecServer({
         onSpawn: (_cmd, _args, files) => {
           files.set(metaFile, JSON.stringify({ port: 12345, daemonHash }));
@@ -167,7 +207,7 @@ describe("containerProxy", () => {
 
       expect(result.port).toBe(12345);
       expect(result.metaFile).toBe(metaFile);
-      expect(result.pidFile).toBe(stablePidPath(identity));
+      expect(result.pidFile).toBe(stablePidPath(identity, TEST_UID));
       expect(execServer.spawnCalls).toHaveLength(1);
       expect(execServer.spawnCalls[0].cmd).toBe(
         "/home/dev/.kiro-server/bin/abc/node",
@@ -186,7 +226,7 @@ describe("containerProxy", () => {
 
     it("writes the bundled daemon and passes the config as argv", async () => {
       const identity = makeIdentity("/workspaces/script-test");
-      const metaFile = stableMetaPath(identity);
+      const metaFile = stableMetaPath(identity, TEST_UID);
       const execServer = makeFakeExecServer({
         onSpawn: (_cmd, _args, files) => {
           files.set(metaFile, JSON.stringify({ port: 22222, daemonHash }));
@@ -209,8 +249,8 @@ describe("containerProxy", () => {
 
     it("cleans up stale meta and pid files before starting", async () => {
       const identity = makeIdentity("/workspaces/cleanup-test");
-      const metaFile = stableMetaPath(identity);
-      const pidFile = stablePidPath(identity);
+      const metaFile = stableMetaPath(identity, TEST_UID);
+      const pidFile = stablePidPath(identity, TEST_UID);
       let metaExistedAtSpawn = true;
       let pidExistedAtSpawn = true;
       const execServer = makeFakeExecServer({
@@ -232,7 +272,7 @@ describe("containerProxy", () => {
 
     it("reuses a live relay when the daemon hash matches", async () => {
       const identity = makeIdentity("/workspaces/live");
-      const metaFile = stableMetaPath(identity);
+      const metaFile = stableMetaPath(identity, TEST_UID);
       const execServer = makeFakeExecServer({ live: true });
       execServer.files.set(
         metaFile,
@@ -241,13 +281,13 @@ describe("containerProxy", () => {
 
       const result = await start(execServer, identity);
 
-      expect(execServer.spawn).not.toHaveBeenCalled();
+      expect(execServer.spawnCalls).toHaveLength(0);
       expect(result.port).toBe(5555);
     });
 
     it("replaces a live relay when the daemon hash differs", async () => {
       const identity = makeIdentity("/workspaces/stale");
-      const metaFile = stableMetaPath(identity);
+      const metaFile = stableMetaPath(identity, TEST_UID);
       const execServer = makeFakeExecServer({
         live: true,
         onSpawn: (_cmd, _args, files) => {
@@ -261,7 +301,7 @@ describe("containerProxy", () => {
 
       const result = await start(execServer, identity);
 
-      expect(execServer.spawn).toHaveBeenCalled();
+      expect(execServer.spawnCalls).toHaveLength(1);
       expect(result.port).toBe(6666);
     });
 
@@ -272,6 +312,37 @@ describe("containerProxy", () => {
       await expect(start(execServer, identity)).rejects.toThrow(
         "missing fs or spawn",
       );
+    });
+
+    it("uses per-user /tmp/artizo-<uid> paths", () => {
+      const identity = makeIdentity("/workspaces/uid-test");
+      expect(relayBaseDir(1000)).toBe("/tmp/artizo-1000");
+      expect(relayScriptPath(1000)).toBe("/tmp/artizo-1000/relay.cjs");
+      expect(stableMetaPath(identity, 1000)).toMatch(
+        /^\/tmp\/artizo-1000\/[a-f0-9]{16}\.meta\.json$/,
+      );
+      expect(stablePidPath(identity, 1000)).toMatch(
+        /^\/tmp\/artizo-1000\/[a-f0-9]{16}\.pid$/,
+      );
+    });
+
+    it("refuses to write or spawn when the remote relay dir fails ownership/mode check", async () => {
+      const identity = makeIdentity("/workspaces/bad-dir");
+      const execServer = makeFakeExecServer({ dirOk: false });
+
+      await expect(start(execServer, identity)).rejects.toThrow(/0700/);
+      expect(execServer.spawnCalls).toHaveLength(0);
+      expect(execServer.files.size).toBe(0);
+    });
+
+    it("readRelayMeta returns undefined when dir/file ownership or mode check fails", async () => {
+      const identity = makeIdentity("/workspaces/unowned-meta");
+      const metaFile = stableMetaPath(identity, TEST_UID);
+      const execServer = makeFakeExecServer({ metaOk: false });
+      execServer.files.set(metaFile, JSON.stringify({ port: 9999 }));
+
+      const meta = await readRelayMeta(execServer, metaFile);
+      expect(meta).toBeUndefined();
     });
   });
 });

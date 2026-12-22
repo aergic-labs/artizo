@@ -25,6 +25,7 @@ import { getDockerPath } from "../docker/execPolicy.js";
 import type { IServerManager } from "./serverManager";
 import {
   stableMetaPath,
+  remoteUid,
   readRelayMeta,
   isRelayLive,
   type StableWorkspaceIdentity,
@@ -375,7 +376,6 @@ export class RemoteAuthorityResolver {
       hostWorkspacePath: proxy.hostWorkspacePath,
       workspacePath: proxy.workspacePath,
     };
-    const metaFile = stableMetaPath(identity);
 
     // Chained authority: VS Code passes the parent's ExecServer in the
     // resolve context. Legacy bare payloads have no context, so fall back to
@@ -406,6 +406,16 @@ export class RemoteAuthorityResolver {
         message: "Container configuration changed; rebuild requested.",
       };
     }
+
+    const uid = await remoteUid(execServer);
+    if (uid === undefined) {
+      return {
+        type: "error",
+        message:
+          "Could not determine remote uid on the SSH host. Reopen the folder over SSH and try again.",
+      };
+    }
+    const metaFile = stableMetaPath(identity, uid);
 
     // Read the relay's port from its meta file. If nothing is listening, heal
     // the relay (idle timeout, reboot, crash) and re-read.

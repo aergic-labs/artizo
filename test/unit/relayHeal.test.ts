@@ -98,7 +98,19 @@ function makeFakeExecServer(opts: {
     },
     spawn: vi.fn(async (cmd: string, args: string[]) => {
       spawnCalls.push({ cmd, args });
-      const scripted = opts.spawnImpl ? opts.spawnImpl(cmd, args, files) : {};
+      let scripted: ScriptedSpawn;
+      if (cmd === "id" && args[0] === "-u") {
+        scripted = { status: 0, out: `${TEST_UID}\n` };
+      } else if (cmd === "sh" && args[0] === "-c" && (args[1] ?? "").includes('cat "$f"')) {
+        const m = (args[1] ?? "").match(/f='([^']+)'/);
+        const p = m?.[1];
+        scripted =
+          p && files.has(p)
+            ? { status: 0, out: files.get(p)! }
+            : { status: 1, out: "" };
+      } else {
+        scripted = opts.spawnImpl ? opts.spawnImpl(cmd, args, files) : {};
+      }
       const stdoutCbs: ((d: Uint8Array) => void)[] = [];
       const stderrCbs: ((d: Uint8Array) => void)[] = [];
       let exitResolve!: (e: { status: number; message?: string }) => void;
@@ -158,14 +170,16 @@ const baseParams: HealParams = {
   metaFileTimeoutMs: 200,
 };
 
+const TEST_UID = 1000;
 const META_HOST_NODE = "/opt/kiro-server/bin/abc/node";
 const META_CONTAINER_NODE = "/tmp/.trae-server/node";
-const META_FILE = stableMetaPath(identity);
-const PID_FILE = stablePidPath(identity);
+const META_FILE = stableMetaPath(identity, TEST_UID);
+const PID_FILE = stablePidPath(identity, TEST_UID);
 
 /** Heal info the relay writes at startup. */
 function metaJson(
   overrides: Partial<{
+    hostNodePath: string;
     nodePath: string;
     installPath: string;
     containerId: string;
@@ -258,7 +272,7 @@ describe("healRelay", () => {
 
     const relaySpawn = server.spawnCalls.find((s) => s.cmd === META_HOST_NODE);
     expect(relaySpawn).toBeDefined();
-    expect(relaySpawn!.args[0]).toBe("/tmp/artizo-relay.cjs");
+    expect(relaySpawn!.args[0]).toBe(`/tmp/artizo-${TEST_UID}/relay.cjs`);
     const config = JSON.parse(relaySpawn!.args[1] as string);
     expect(config).toMatchObject({
       containerId: "abc123fullid",
@@ -321,6 +335,16 @@ describe("healRelay", () => {
     expect(result.kind).toBe("error");
   });
 
+  it("rejects a non-absolute hostNodePath without spawning it", async () => {
+    const server = makeFakeExecServer();
+    server.files.set(META_FILE, metaJson({ hostNodePath: "relative/node" }));
+    const result = await healRelay(server, baseParams, () => {});
+    expect(result.kind).toBe("error");
+    expect(
+      server.spawnCalls.some((s) => s.cmd === "relative/node"),
+    ).toBe(false);
+  });
+
   it("uses containerId short hash when hostWorkspacePath is empty", async () => {
     const emptyHomeIdentity = { ...identity, hostWorkspacePath: "" };
     const server = makeFakeExecServer({
@@ -329,7 +353,7 @@ describe("healRelay", () => {
         return { status: 0, out: "" };
       },
     });
-    server.files.set(stableMetaPath(emptyHomeIdentity), metaJson());
+    server.files.set(stableMetaPath(emptyHomeIdentity, TEST_UID), metaJson());
     const result = await healRelay(
       server,
       { ...baseParams, identity: emptyHomeIdentity },

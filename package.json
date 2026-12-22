@@ -483,7 +483,8 @@
         "artizo.dockerRemotePath": {
           "type": "string",
           "default": "docker",
-          "description": "Path to the Docker executable on the remote SSH host. Used when Artizo drives Docker on the remote through the ExecServer. Defaults to `docker`."
+          "description": "Path to the Docker executable on the remote SSH host. Used when Artizo drives Docker on the remote through the ExecServer. Defaults to `docker`.",
+          "scope": "application"
         },
         "artizo.wslcPath": {
           "type": "string",
