@@ -10,8 +10,8 @@
 
 import * as vscode from "vscode";
 import * as net from "node:net";
-import { decodeAuthority } from "../utils/uriUtils";
-import { validateSshTarget } from "../ssh/target";
+import * as path from "node:path";
+import { buildRemoteAuthority, decodeAuthority } from "../utils/uriUtils";
 import {
   dockerInspect,
   type ContainerInfo,
@@ -19,26 +19,28 @@ import {
   dockerSpawn,
   tcpRelayScript,
   pipeDockerRelay,
+  type DockerProcess,
 } from "../utils/dockerUtils";
 import { getDockerPath } from "../docker/execPolicy.js";
 import type { IServerManager } from "./serverManager";
 import {
-  relayBaseDir,
-  relayFileStem,
-  type ProxyAuthorityInfo,
+  stableMetaPath,
+  remoteUid,
+  readRelayMeta,
+  isRelayLive,
+  type StableWorkspaceIdentity,
 } from "./containerProxy";
+import { type TunnelController } from "./sshTunnel";
 import {
-  startManagedSshTunnel,
-  resolveSshBinary,
-  type TunnelController,
-} from "./sshTunnel";
-import { startExecServerBridge, type ExecServer as ExecServerLike } from "./execServerBridge";
+  startExecServerBridge,
+  type ExecServer as ExecServerLike,
+} from "./execServerBridge";
 import {
-  startAskpass,
-  sshEnvForAskpass,
-  batchModeArgs,
-  type AskpassHandle,
-} from "../ssh/askpass";
+  wrapExecServer,
+  isUnsupportedExecServerError,
+  EXEC_SERVER_UNSUPPORTED_MESSAGE,
+} from "./execServerErrors";
+
 import { checkContainerConfig } from "./configCheck";
 import {
   launchProvision,
@@ -46,10 +48,11 @@ import {
   dotfilesFromConfig,
 } from "../devcontainer/api";
 import { resolveConfigVars } from "../devcontainer/readResolvedConfig";
-import { URI } from "vscode-uri";
+import { cliFileUri } from "../devcontainer/cliUri";
 import { buildIdentityLabels } from "../workflows/postLaunch";
 import { getPlatformAdapter } from "../platform";
 import { PortForwarder } from "../ports/portForwarder.js";
+import { normalizeContainerHost } from "../ports/portTarget.js";
 import { PortViewProvider } from "../ports/portView.js";
 import { getLogger } from "../utils/logger";
 
@@ -62,10 +65,35 @@ export interface ResolvedAuthority {
   connectionToken?: string;
 }
 
+/**
+ * Payload encoded into a devcontainer-over-SSH authority.
+ *
+ * `v: 1` payloads carry the parent authority in `via` and are already stable.
+ * Legacy payloads (`proxy: true`) carry the SSH endpoint instead; the parent
+ * is rebuilt from it.
+ */
+interface StableProxyPayload {
+  v?: 1;
+  via?: string;
+  sshHost?: string;
+  sshUser?: string;
+  sshPort?: number;
+  hostWorkspacePath: string;
+  workspacePath: string;
+  /** Set for attached-container over SSH. */
+  containerId?: string;
+}
+
 /** Result of resolving an authority: success or error. */
 export type ResolveResult =
   | { type: "success"; authority: ResolvedAuthority }
   | { type: "error"; message: string };
+
+/** Context VS Code passes to `resolve` for a chained authority. */
+interface ResolveContext {
+  resolveAttempt: number;
+  execServer?: ExecServerLike;
+}
 
 /** The two supported remote authority schemes. */
 export const SCHEME_DEV_CONTAINER = "artizo-container";
@@ -78,6 +106,9 @@ export const SCHEME_ATTACHED_CONTAINER = "attached-container";
  */
 const LABEL_LOCAL_FOLDER_ARTIZO = "artizo.local_folder";
 const LABEL_LOCAL_FOLDER_SPEC = "devcontainer.local_folder";
+/** Clone-in-volume containers carry the volume, not a local folder. */
+const LABEL_VOLUME_NAME_ARTIZO = "artizo.volume_name";
+const LABEL_VOLUME_NAME_SPEC = "devcontainer.volume_name";
 
 /**
  * Options for the authority resolver.
@@ -85,8 +116,6 @@ const LABEL_LOCAL_FOLDER_SPEC = "devcontainer.local_folder";
 export interface AuthorityResolverOptions {
   dockerPath?: string;
   serverManager?: IServerManager;
-  /** Extension install path - used to locate the askpass scripts. */
-  extensionPath?: string;
   /** Extension context - used to register the Ports view and set the `artizo.connected` context key. */
   context?: vscode.ExtensionContext;
 }
@@ -97,18 +126,15 @@ export interface AuthorityResolverOptions {
  * For dev-container authorities, the hex-encoded portion is a workspace path.
  * The resolver finds the container by matching Docker labels.
  *
- * For attached-container authorities, the hex-encoded portion is a container
- * name (older authorities carry an id). Docker accepts either, so the resolver
- * passes it straight through.
+ * For attached-container authorities, the hex-encoded portion is a container ID.
+ * The resolver looks up the container directly by ID.
  */
 export class RemoteAuthorityResolver {
   private readonly dockerPathOverride: string | undefined;
   private serverManager: IServerManager | undefined;
   private forwardServer: net.Server | undefined;
   /** Active sockets + docker exec children from forwardContainerPort. */
-  private readonly forwardConnections: Set<{ socket: net.Socket; child: import("node:child_process").ChildProcess }> = new Set();
-  /** Extension install path (for locating bundled askpass scripts). */
-  private readonly extensionPath: string | undefined;
+  private readonly forwardConnections: Set<{ socket: net.Socket; child: DockerProcess }> = new Set();
   /** Extension context (for registering the Ports view + `artizo.connected` context key). */
   private readonly context: vscode.ExtensionContext | undefined;
   /** Port forwarder for user-app ports declared via `forwardPorts` in devcontainer.json. */
@@ -125,13 +151,13 @@ export class RemoteAuthorityResolver {
   constructor(options?: AuthorityResolverOptions) {
     this.dockerPathOverride = options?.dockerPath;
     this.serverManager = options?.serverManager;
-    this.extensionPath = options?.extensionPath;
     this.context = options?.context;
   }
 
   setServerManager(sm: IServerManager): void {
     this.serverManager = sm;
   }
+
 
   /**
    * Tear down all SSH tunnels spawned by the proxy path and stop their
@@ -173,7 +199,10 @@ export class RemoteAuthorityResolver {
    * @param authority - The full authority string (e.g., "artizo-container+7265706f")
    * @returns Resolve result with connection info or error
    */
-  async resolve(authority: string): Promise<ResolveResult> {
+  async resolve(
+    authority: string,
+    context?: ResolveContext,
+  ): Promise<ResolveResult> {
     let decoded: { scheme: string; id: string };
     try {
       decoded = decodeAuthority(authority);
@@ -187,16 +216,23 @@ export class RemoteAuthorityResolver {
 
     const { scheme, id } = decoded;
 
-    // Production State 4: a bare `artizo-container+<hex>` or
+    // Devcontainer-over-SSH: a `artizo-container+<hex>` or
     // `attached-container+<hex>` authority whose hex decodes to a JSON payload
-    // with `proxy: true`. The workspace-side extension (running on the SSH
-    // host after side-load) encodes the SSH endpoint + relay port + container
-    // token. The Windows-side resolver opens an `ssh -L` tunnel to the SSH
-    // host's relay daemon and returns `127.0.0.1:<local_port>` so VS Code
-    // connects through the tunnel. No Docker lookup happens on the apex host.
+    // (`v: 1` with `via`, or legacy `proxy: true`), chained to the parent SSH
+    // authority. The payload carries the workspace's stable identity and the
+    // parent only; the resolver reaches the SSH host's relay through the
+    // parent's ExecServer and returns `127.0.0.1:<local_port>` so VS Code
+    // connects through the bridge. No Docker lookup happens on the apex host.
     const proxy = tryParseProxyPayload(id);
     if (proxy) {
-      return this.resolveViaProxy(proxy);
+      try {
+        return await this.resolveViaProxy(proxy, context);
+      } catch (err: unknown) {
+        if (isUnsupportedExecServerError(err)) {
+          return { type: "error", message: EXEC_SERVER_UNSUPPORTED_MESSAGE };
+        }
+        throw err;
+      }
     }
 
     if (scheme === SCHEME_DEV_CONTAINER) {
@@ -267,374 +303,211 @@ export class RemoteAuthorityResolver {
 
   /**
    * Run the config drift check for a container on an SSH host, via the
-   * ExecServer. Returns "ok" to proceed or "abort" (user chose Rebuild:
-   * the prompt directs them to run Rebuild from the plain-SSH window,
-   * since this side cannot drive a rebuild).
+   * ExecServer. Never blocks resolve on check failure or user notification.
    */
   private async checkRemoteConfig(
     execServer: ExecServerLike,
-    proxy: ProxyAuthorityInfo,
-  ): Promise<"ok" | "abort"> {
+    proxy: StableProxyPayload,
+    knownContainerId?: string,
+    dockerPath?: string,
+  ): Promise<void> {
     try {
-      const { checkContainerConfigRemote } = await import(
+      const { checkContainerConfigRemote, remoteFindContainer } = await import(
         "./configCheckRemote.js"
       );
-      // Find the container by the host workspace folder label.
-      if (!proxy.hostWorkspacePath) {
-        return "ok";
-      }
-      const { remoteFindContainer } = await import("./configCheckRemote.js");
-      const containerId = await remoteFindContainer(
-        execServer,
-        proxy.hostWorkspacePath,
-        (m) => log.debug(m),
-      );
+      const containerId =
+        knownContainerId ??
+        (proxy.hostWorkspacePath
+          ? await remoteFindContainer(
+              execServer,
+              proxy.hostWorkspacePath,
+              (m) => log.debug(m),
+              dockerPath,
+            )
+          : undefined);
       if (!containerId) {
-        return "ok";
+        return;
       }
       const outcome = await checkContainerConfigRemote(
         execServer,
         containerId,
         (m) => log.debug(m),
+        dockerPath,
       );
       if (outcome.kind === "changed") {
-        await vscode.window.showWarningMessage(
+        void vscode.window.showWarningMessage(
           `Container config has changed: ${outcome.files.join(", ")}. To rebuild, open the folder on the SSH host and run 'Artizo: Rebuild Container'.`,
-          "Continue anyway",
         );
-        return "ok";
+        return;
       }
       if (outcome.kind === "no-label") {
-        await vscode.window.showWarningMessage(
+        void vscode.window.showWarningMessage(
           "This container predates config tracking. To enable change detection, rebuild it from the SSH host window.",
-          "Continue anyway",
         );
-        return "ok";
+        return;
       }
       if (outcome.kind === "skip") {
         log.info(`Config drift check skipped: ${outcome.reason}`);
       }
-      return "ok";
     } catch (err: unknown) {
       log.error(
         `Config drift check failed: ${err instanceof Error ? err.message : String(err)}`,
       );
-      return "ok"; // never block resolve on a check failure
     }
   }
 
   /**
-   * State 4 proxy path. The authority was encoded by the workspace-side
-   * extension (running on the SSH host) with the relay daemon's listener
-   * port, the container's connection token, and the SSH endpoint. The apex
-   * host (Windows/macOS) opens an `ssh -L` tunnel from a free local port to
-   * the relay on the SSH host, then returns `127.0.0.1:<local_port>` so VS
-   * Code connects through the tunnel. No Docker lookup happens here.
+   * Devcontainer-over-SSH path. The authority carries only the workspace's
+   * stable identity (host workspace path, container workspace path) plus the
+   * parent authority. The relay's meta path is derived from the identity, so
+   * it is stable across reopens and container rebuilds.
    *
-   * When the SSH resolver implements resolveExecServer (zygos), an
-   * ExecServer bridge is used instead of ssh -L. No ssh process spawned,
-   * no askpass, no password prompt.
-   *
-   * Tunnels and bridges are tracked in `this.tunnels` for cleanup on
+   * The relay is reached through the parent's ExecServer: read its port from
+   * the meta file, probe it with `tcpConnect`, heal it if it died, then bridge
+   * a local port to it. Tunnels are tracked in `this.tunnels` for cleanup on
    * `dispose()`.
    */
   private async resolveViaProxy(
-    proxy: ProxyAuthorityInfo,
+    proxy: StableProxyPayload,
+    context?: ResolveContext,
   ): Promise<ResolveResult> {
-    // Try ExecServer first. When the SSH resolver implements
-    // resolveExecServer (zygos does), we get an already-authenticated
-    // connection. No ssh -L tunnel, no askpass, no password prompt.
-    const execServer = await this.tryGetExecServer(proxy.sshAuthority);
-    if (execServer) {
-      // Config drift check on the SSH host via the ExecServer. Runs before
-      // the bridge is established; a mismatch prompt may abort the resolve.
-      const checkOutcome = await this.checkRemoteConfig(execServer, proxy);
-      if (checkOutcome === "abort") {
-        return {
-          type: "error",
-          message: "Container configuration changed; rebuild requested.",
-        };
-      }
+    const identity: StableWorkspaceIdentity = {
+      hostWorkspacePath: proxy.hostWorkspacePath,
+      workspacePath: proxy.workspacePath,
+      ...(proxy.containerId ? { containerId: proxy.containerId } : {}),
+    };
 
-      const legacy =
-        typeof proxy.relayPort === "number" &&
-        typeof proxy.connectionToken === "string";
-      let relayPort: number;
-      let connectionToken: string;
-
-      if (legacy) {
-        // Legacy payload: the relay port and token are encoded in the
-        // authority. Keep today's behavior, including the heal.
-        relayPort = proxy.relayPort as number;
-        connectionToken = proxy.connectionToken as string;
-        // Self-heal: if the relay daemon on the SSH host died (laptop slept
-        // past the 30-min idle timeout, ssh-host reboot, crash), the cached
-        // relayPort points at nothing. Probe it; on failure re-spawn the relay
-        // through the ExecServer. Only possible when the payload carries the
-        // container identity; older payloads skip the heal and fall through
-        // to the bridge attempt (today's behavior).
-        if (proxy.containerId && proxy.containerPort && proxy.installPath) {
-          const { probeRelayPort, healRelay } = await import("./relayHeal.js");
-          const alive = await probeRelayPort(execServer, relayPort, (m) =>
-            log.debug(m),
-          );
-          if (!alive) {
-            const heal = await healRelay(
-              execServer,
-              {
-                containerId: proxy.containerId,
-                containerPort: proxy.containerPort,
-                installPath: proxy.installPath,
-                hostWorkspacePath: proxy.hostWorkspacePath,
-              },
-              (m) => log.debug(m),
-            );
-            if (heal.kind === "ok") {
-              relayPort = heal.relayPort;
-            } else if (heal.kind === "container-missing") {
-              return { type: "error", message: heal.message };
-            } else if (heal.kind === "error") {
-              log.error(`Relay heal failed: ${heal.message}`);
-              // Fall through to bridge attempt against the original port;
-              // today's behavior is the timeout, no regression.
-            }
-          }
-        }
-      } else {
-        // New payload: discover the container, relay port, and token at
-        // resolve time. Nothing volatile is encoded in the authority.
-        const { remoteFindContainer } = await import("./configCheckRemote.js");
-        const { readRelayMeta, probeRelayPort, healRelay } = await import(
-          "./relayHeal.js"
-        );
-        const containerId = await remoteFindContainer(
-          execServer,
-          proxy.hostWorkspacePath,
-          (m) => log.debug(m),
-        );
-        if (!containerId) {
-          return {
-            type: "error",
-            message: `No container found for ${proxy.hostWorkspacePath} on the SSH host; rebuild the container.`,
-          };
-        }
-        const meta = await readRelayMeta(execServer, containerId, (m) =>
-          log.debug(m),
-        );
-        if (!meta) {
-          return {
-            type: "error",
-            message: `Relay meta file for ${proxy.hostWorkspacePath} is missing on the SSH host; rebuild the container.`,
-          };
-        }
-        relayPort = meta.port;
-        const installPath = meta.installPath;
-        if (!installPath) {
-          return {
-            type: "error",
-            message: `Relay meta file for ${proxy.hostWorkspacePath} has no installPath; rebuild the container.`,
-          };
-        }
-        const alive = await probeRelayPort(execServer, relayPort, (m) =>
-          log.debug(m),
-        );
-        if (!alive) {
-          const heal = await healRelay(
-            execServer,
-            {
-              containerId,
-              containerPort: meta.containerPort,
-              installPath,
-              hostWorkspacePath: proxy.hostWorkspacePath,
-            },
-            (m) => log.debug(m),
-          );
-          if (heal.kind === "ok") {
-            relayPort = heal.relayPort;
-          } else if (heal.kind === "container-missing") {
-            return { type: "error", message: heal.message };
-          } else if (heal.kind === "error") {
-            log.error(`Relay heal failed: ${heal.message}`);
-          }
-        }
-        const token = await readConnectionTokenViaExecServer(
-          execServer,
-          containerId,
-          installPath,
-          (m) => log.debug(m),
-        );
-        if (!token) {
-          return {
-            type: "error",
-            message: `Could not read the connection token for ${proxy.hostWorkspacePath}; rebuild the container.`,
-          };
-        }
-        connectionToken = token;
-      }
-
-      try {
-        const controller = await startExecServerBridge(
-          execServer,
-          "127.0.0.1",
-          relayPort,
-        );
-        const localPort = controller.localPort;
-        this.tunnels.set(localPort, controller);
-        return {
-          type: "success",
-          authority: {
-            host: "127.0.0.1",
-            port: localPort,
-            connectionToken,
-          },
-        };
-      } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : String(err);
-        const action = await vscode.window.showErrorMessage(
-          `Artizo remote setup failed: ${message}`,
-          "Retry",
-        );
-        if (action === "Retry") {
-          await vscode.commands.executeCommand(
-            "workbench.action.reloadWindow",
-          );
-        }
-        return {
-          type: "error",
-          message: `Artizo execServer bridge failed: ${message}`,
-        };
-      }
+    // Chained authority: VS Code passes the parent's ExecServer in the
+    // resolve context. Legacy bare payloads have no context, so fall back to
+    // getRemoteExecServer once during the transition.
+    const parentAuthority = parentAuthorityOf(proxy);
+    const rawExecServer =
+      context?.execServer ??
+      (parentAuthority
+        ? await this.tryGetExecServer(parentAuthority)
+        : undefined);
+    // Translate "unsupported" rejections from a partial exec server (e.g.
+    // Kiro's SageMaker-derived one) into a clear message at the point of use.
+    const execServer = rawExecServer ? wrapExecServer(rawExecServer) : undefined;
+    if (!execServer) {
+      return {
+        type: "error",
+        message:
+          "Artizo needs an ExecServer from the SSH resolver. Install the Zygos Remote SSH extension instead.",
+      };
     }
 
-    // Fallback: ssh -L tunnel with askpass.
-    let askpassOwned = false;
-    let askpass: Awaited<ReturnType<typeof startAskpass>>;
-    try {
-      askpass = this.extensionPath
-        ? await startAskpass(this.extensionPath, {
-            title: `Artizo: SSH password for ${proxy.sshHost}`,
-            modalPrompt: true,
-            scope: `${proxy.sshUser}@${proxy.sshHost}:${proxy.sshPort}`,
-          })
-        : undefined;
-      try {
-        const legacy =
-          typeof proxy.relayPort === "number" &&
-          typeof proxy.connectionToken === "string";
-        let relayPort: number;
-        let connectionToken: string;
-        if (legacy) {
-          relayPort = proxy.relayPort as number;
-          connectionToken = proxy.connectionToken as string;
-        } else {
-          // New payload: discover the container, relay port, and token over
-          // ssh before opening the tunnel.
-          const target: SshTarget = {
-            sshHost: proxy.sshHost,
-            sshUser: proxy.sshUser,
-            sshPort: proxy.sshPort,
-            askpass,
-          };
-          const containerId = await sshFindContainer(
-            target,
-            proxy.hostWorkspacePath,
-            (m) => log.debug(m),
-          );
-          if (!containerId) {
-            return {
-              type: "error",
-              message: `No container found for ${proxy.hostWorkspacePath} on the SSH host; rebuild the container.`,
-            };
-          }
-          const meta = await sshReadRelayMeta(target, containerId, (m) =>
-            log.debug(m),
-          );
-          if (!meta) {
-            return {
-              type: "error",
-              message: `Relay meta file for ${proxy.hostWorkspacePath} is missing on the SSH host; rebuild the container.`,
-            };
-          }
-          relayPort = meta.port;
-          if (!meta.installPath) {
-            return {
-              type: "error",
-              message: `Relay meta file for ${proxy.hostWorkspacePath} has no installPath; rebuild the container.`,
-            };
-          }
-          const token = await sshReadConnectionToken(
-            target,
-            containerId,
-            meta.installPath,
-            (m) => log.debug(m),
-          );
-          if (!token) {
-            return {
-              type: "error",
-              message: `Could not read the connection token for ${proxy.hostWorkspacePath}; rebuild the container.`,
-            };
-          }
-          connectionToken = token;
-        }
-        const controller = await startManagedSshTunnel({
-          sshHost: proxy.sshHost,
-          sshUser: proxy.sshUser,
-          sshPort: proxy.sshPort,
-          remotePort: relayPort,
-          askpass,
-        });
-        const localPort = controller.localPort;
-        // Tear down the askpass server alongside the tunnel so we don't
-        // leave a listening socket/pipe orphaned on extension deactivation.
-        if (askpass) {
-          askpassOwned = true;
-          const askpassServer = askpass.server;
-          const originalStop = controller.stop.bind(controller);
-          controller.stop = () => {
-            originalStop();
-            void askpassServer.stop().catch(() => {
-              /* best effort */
-            });
-          };
-        }
-        this.tunnels.set(localPort, controller);
-        return {
-          type: "success",
-          authority: {
-            host: "127.0.0.1",
-            port: localPort,
-            connectionToken,
-          },
-        };
-      } catch (err: unknown) {
-        const message = err instanceof Error ? err.message : String(err);
-        // Evict host passwords so a retry re-prompts instead of reusing
-        // a bad password.
-        if (askpass?.server.usedHostPassword) {
-          await askpass.server.evictHostPasswords();
-        }
-        const action = await vscode.window.showErrorMessage(
-          `Artizo SSH tunnel failed: ${message}`,
-          "Retry",
-        );
-        if (action === "Retry") {
-          await vscode.commands.executeCommand(
-            "workbench.action.reloadWindow",
-          );
-        }
+    const uid = await remoteUid(execServer);
+    if (uid === undefined) {
+      return {
+        type: "error",
+        message:
+          "Could not determine remote uid on the SSH host. Reopen the folder over SSH and try again.",
+      };
+    }
+    const metaFile = stableMetaPath(identity, uid);
+
+    // Read the relay's port from its meta file. If nothing is listening, heal
+    // the relay (idle timeout, reboot, crash) and re-read.
+    let meta = await readRelayMeta(execServer, metaFile);
+
+    // Config drift check on the SSH host via the ExecServer, reusing
+    // meta.containerId / meta.dockerPath when available.
+    await this.checkRemoteConfig(
+      execServer,
+      proxy,
+      meta?.containerId ?? proxy.containerId,
+      meta?.dockerPath,
+    );
+
+    let port = meta?.port;
+    if (!port || !(await isRelayLive(execServer, port))) {
+      const { healRelay } = await import("./relayHeal.js");
+      const heal = await healRelay(execServer, { identity }, (m) =>
+        log.debug(m),
+      );
+      if (heal.kind === "container-missing") {
+        return { type: "error", message: heal.message };
+      }
+      if (heal.kind === "error") {
+        log.error(`Relay heal failed: ${heal.message}`);
+        return { type: "error", message: heal.message };
+      }
+      if (heal.kind === "no-heal-info") {
+        log.info("Relay heal skipped: no meta file on the SSH host");
         return {
           type: "error",
-          message: `Artizo SSH tunnel failed: ${message}`,
+          message:
+            "The container relay is not running and has no heal info on the SSH host. Reopen the folder over SSH and try again.",
         };
       }
-    } finally {
-      // Stop the askpass server only if the controller didn't take
-      // ownership of its lifecycle (i.e. the tunnel failed).
-      if (askpass && !askpassOwned) {
-        await askpass.server.stop().catch(() => {
+      meta = await readRelayMeta(execServer, metaFile);
+      port = meta?.port;
+    }
+
+    if (!port) {
+      return {
+        type: "error",
+        message:
+          "The container relay is not running and could not be started. Reopen the folder over SSH and try again.",
+      };
+    }
+
+    // The relay is a dumb byte pipe, so the client must send the container's
+    // real token. Read it from the container through the ExecServer.
+    const token = await readContainerToken(
+      execServer,
+      meta?.containerId,
+      meta?.nodePath,
+      (m) => log.debug(m),
+      meta?.dockerPath,
+    );
+    if (!token) {
+      return {
+        type: "error",
+        message:
+          "Could not read the container's connection token. Reopen the folder over SSH and try again.",
+      };
+    }
+
+    try {
+      const controller = await startExecServerBridge(
+        execServer,
+        "127.0.0.1",
+        port,
+      );
+      // Stop any prior bridges from earlier resolve attempts in this window.
+      for (const prev of this.tunnels.values()) {
+        try {
+          prev.stop();
+        } catch {
           /* best effort */
-        });
+        }
       }
+      this.tunnels.clear();
+      const localPort = controller.localPort;
+      this.tunnels.set(localPort, controller);
+      return {
+        type: "success",
+        authority: {
+          host: "127.0.0.1",
+          port: localPort,
+          connectionToken: token,
+        },
+      };
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      const action = await vscode.window.showErrorMessage(
+        `Artizo remote setup failed: ${message}`,
+        "Retry",
+      );
+      if (action === "Retry") {
+        await vscode.commands.executeCommand("workbench.action.reloadWindow");
+      }
+      return {
+        type: "error",
+        message: `Artizo execServer bridge failed: ${message}`,
+      };
     }
   }
 
@@ -672,7 +545,7 @@ export class RemoteAuthorityResolver {
         ...dotfilesFromConfig(vscode.workspace.getConfiguration()),
         workspaceFolder,
         additionalLabels: idLabels,
-        configFile: configPath ? URI.file(configPath) : undefined,
+        configFile: configPath ? cliFileUri(configPath) : undefined,
         expectExistingContainer: true,
         removeExistingContainer: false,
         log: (text: string) => log.info(text),
@@ -870,19 +743,28 @@ export class RemoteAuthorityResolver {
 
       const server = net.createServer(
         { pauseOnConnect: true },
-        (localSocket) => {
-          const child = dockerSpawn(
-            this.dockerPathOverride ?? getDockerPath(),
-            [
-              "exec",
-              "-i",
-              containerId,
-              nodePath,
-              "-e",
-              tcpRelayScript(containerPort),
-            ],
-            { stdio: ["pipe", "pipe", "pipe"] },
-          );
+        async (localSocket) => {
+          let child: DockerProcess;
+          try {
+            child = await dockerSpawn(
+              this.dockerPathOverride ?? getDockerPath(),
+              [
+                "exec",
+                "-i",
+                containerId,
+                nodePath,
+                "-e",
+                tcpRelayScript(containerPort),
+              ],
+              { stdio: ["pipe", "pipe", "pipe"] },
+            );
+          } catch (err: unknown) {
+            log.error(
+              `Forward spawn failed: ${err instanceof Error ? err.message : String(err)}`,
+            );
+            localSocket.destroy();
+            return;
+          }
 
           const conn = { socket: localSocket, child };
           this.forwardConnections.add(conn);
@@ -933,20 +815,25 @@ export class RemoteAuthorityResolver {
       // Object entries (e.g. { port, label }) are rejected here; labels
       // belong in portsAttributes.
       let port: number;
+      let containerHost: string | undefined;
       if (typeof entry === "number") {
         port = entry;
       } else if (typeof entry === "string") {
-        // "host:port": extract the port suffix. The host part names the
-        // container interface to bind; Artizo's listener forwards to the
-        // container port regardless of host, so only the port is used.
-        const match = entry.match(/:(\d+)$/);
-        if (!match) {
+        // "host:port" names the container-side interface (Compose service
+        // name or network alias). Bare numbers and numeric strings use
+        // loopback, the pre-Compose behavior.
+        const match = entry.match(/^(.+):(\d+)$/);
+        if (match) {
+          containerHost = normalizeContainerHost(match[1]);
+          port = Number(match[2]);
+        } else if (/^\d+$/.test(entry)) {
+          port = Number(entry);
+        } else {
           log.warn(
             `Skipping forwardPorts entry without :port: ${JSON.stringify(entry)}`,
           );
           continue;
         }
-        port = Number(match[1]);
       } else {
         log.warn(
           `Skipping invalid forwardPorts entry (must be a number or "host:port" string): ${JSON.stringify(entry)}`,
@@ -957,16 +844,19 @@ export class RemoteAuthorityResolver {
         log.warn(`Skipping out-of-range forwardPorts port: ${port}`);
         continue;
       }
+      const target = containerHost
+        ? `${containerHost}:${port}`
+        : `${port}`;
       try {
-        await forwarder.forwardPort(port, port, undefined, "config");
+        await forwarder.forwardPort(port, port, undefined, "config", containerHost);
       } catch (err) {
         // EADDRINUSE on the host, or listen failure; surface it so the
         // user knows a configured port is not forwarded, but don't block
         // resolve.
         const message = err instanceof Error ? err.message : String(err);
-        log.error(`Failed to forward port ${port}: ${message}`);
+        log.error(`Failed to forward port ${target}: ${message}`);
         void vscode.window.showWarningMessage(
-          `Artizo: could not forward port ${port}: ${message}`,
+          `Artizo: could not forward port ${target}: ${message}`,
         );
       }
     }
@@ -997,10 +887,20 @@ export class RemoteAuthorityResolver {
       return;
     }
 
+    // Chained devcontainer-over-SSH authorities carry a JSON proxy payload in
+    // `id`, not a bare workspace path or container id. Unwrap it so we query
+    // Docker with the host workspace path instead of raw JSON.
+    const proxy = tryParseProxyPayload(id);
+    const lookupKey = proxy ? proxy.hostWorkspacePath : id;
     const containerId =
       scheme === SCHEME_ATTACHED_CONTAINER
-        ? id
-        : await this.findContainerByLabel(id);
+        ? !proxy
+          ? id
+          : proxy.containerId ??
+            (lookupKey ? await this.findContainerByLabel(lookupKey) : undefined)
+        : lookupKey
+          ? await this.findContainerByLabel(lookupKey)
+          : undefined;
     if (!containerId) {
       return;
     }
@@ -1059,7 +959,9 @@ export class RemoteAuthorityResolver {
   }
 
   /**
-   * Find a container by its local-folder label.
+   * Find a container by its workspace identity label: the local folder for
+   * folder-based containers, or the volume name for clone-in-volume
+   * containers (whose authority id is the volume name).
    *
    * Docker's --filter is AND-only, so we can't OR the artizo.* and
    * devcontainer.* labels in one call. Query each, dedup by ID.
@@ -1069,10 +971,11 @@ export class RemoteAuthorityResolver {
     workspacePath: string,
   ): Promise<string | undefined> {
     try {
-      const ids = new Set<string>();
       for (const label of [
         LABEL_LOCAL_FOLDER_ARTIZO,
         LABEL_LOCAL_FOLDER_SPEC,
+        LABEL_VOLUME_NAME_ARTIZO,
+        LABEL_VOLUME_NAME_SPEC,
       ]) {
         const result = await execFilePromise(this.dockerPathOverride ?? getDockerPath(), [
           "ps",
@@ -1083,238 +986,76 @@ export class RemoteAuthorityResolver {
           `label=${label}=${workspacePath}`,
         ]);
         if (result.exitCode !== 0) continue;
-        for (const id of result.stdout.trim().split("\n").filter(Boolean)) {
-          ids.add(id);
-        }
+        const first = result.stdout.trim().split("\n").find(Boolean);
+        if (first) return first;
       }
-      return ids.size > 0 ? ids.values().next().value : undefined;
+      return undefined;
     } catch {
       return undefined;
     }
   }
 
   /**
-   * Get the canonical URI for a remote authority.
-   * Returns the URI unchanged. The authority already encodes the target.
+   * Canonical URI for trust persistence.
+   *
+   * VS Code keys workspace trust on the canonical URI, not the resolve-time
+   * authority (workspaceTrust.ts: getCanonicalUri -> setUrisTrust ->
+   * doGetUriTrustInfo). Devcontainer-over-SSH authorities used to carry
+   * volatile fields (relayPort, connectionToken, containerId) that changed
+   * across relay restarts and container rebuilds, so trust would prompt every
+   * reopen. Legacy payloads still get them stripped here; v1 payloads are
+   * already stable and pass through unchanged.
+   *
+   * Direct apex->devcontainer authorities are already stable; pass through
+   * unchanged.
    */
   getCanonicalURI(uri: vscode.Uri): vscode.Uri {
-    return uri;
+    let decoded;
+    try {
+      decoded = decodeAuthority(uri.authority);
+    } catch {
+      return uri;
+    }
+    const proxy = tryParseProxyPayload(decoded.id);
+    if (!proxy) {
+      return uri;
+    }
+    if (proxy.via) {
+      return uri;
+    }
+    const stablePayload = {
+      sshHost: proxy.sshHost,
+      sshUser: proxy.sshUser,
+      sshPort: proxy.sshPort,
+      hostWorkspacePath: proxy.hostWorkspacePath,
+      workspacePath: proxy.workspacePath,
+    };
+    const stableAuthority = buildRemoteAuthority(
+      decoded.scheme,
+      JSON.stringify(stablePayload),
+    );
+    // Preserve the chained parent (e.g. `@ssh-remote+<hex>`).
+    const atIdx = uri.authority.indexOf("@");
+    const parent = atIdx === -1 ? "" : uri.authority.substring(atIdx);
+    return uri.with({ authority: `${stableAuthority}${parent}` });
   }
 }
 
 // execFilePromise is now imported from ../utils/dockerUtils.js
 
-/** Single-quote a string for safe shell interpolation. */
-function shQuote(s: string): string {
-  return `'${s.replace(/'/g, `'"'"'`)}'`;
-}
-
-interface SshTarget {
-  sshHost: string;
-  sshUser: string;
-  sshPort: number;
-  askpass?: AskpassHandle;
-}
-
-/** Run a command on the SSH host via `ssh`, capturing stdout. */
-async function sshExec(
-  target: SshTarget,
-  command: string,
-  log: (msg: string) => void,
-): Promise<{ stdout: string; status: number; stderr: string }> {
-  const { spawn } = await import("node:child_process");
-  const sshBinary = resolveSshBinary();
-  const args: string[] = [];
-  if (target.sshPort !== 22) args.push("-p", String(target.sshPort));
-  args.push(...batchModeArgs(!!target.askpass));
-  args.push(`${target.sshUser}@${target.sshHost}`, command);
-  const child = spawn(sshBinary, args, {
-    stdio: ["ignore", "pipe", "pipe"],
-    env: sshEnvForAskpass(target.askpass),
-  });
-  const out: Buffer[] = [];
-  const err: Buffer[] = [];
-  child.stdout?.on("data", (d: Buffer) => out.push(d));
-  child.stderr?.on("data", (d: Buffer) => err.push(d));
-  const status = await new Promise<number>((resolve) => {
-    child.on("error", () => resolve(-1));
-    child.on("exit", (code) => resolve(code ?? -1));
-  });
-  const stdout = Buffer.concat(out).toString("utf-8");
-  const stderr = Buffer.concat(err).toString("utf-8").trim();
-  log(
-    `[proxy] ssh exec ${command} -> status=${status} stdout=${stdout.length}b stderr=${stderr.slice(0, 200)}`,
-  );
-  return { stdout, status, stderr };
-}
-
-/** Find a container on the SSH host by workspace-folder label, over ssh. */
-async function sshFindContainer(
-  target: SshTarget,
-  hostWorkspacePath: string,
-  log: (msg: string) => void,
-): Promise<string | undefined> {
-  // Prefer a running container: after a rebuild the stopped predecessor still
-  // carries the same labels, and its relay meta file is stale or gone.
-  for (const all of [false, true]) {
-    const ids = new Set<string>();
-    for (const label of ["artizo.local_folder", "devcontainer.local_folder"]) {
-      const result = await sshExec(
-        target,
-        `docker ps ${all ? "-a " : ""}-q --no-trunc --filter ${shQuote(`label=${label}=${hostWorkspacePath}`)}`,
-        log,
-      );
-      if (result.status !== 0) continue;
-      for (const id of result.stdout.trim().split("\n").filter(Boolean)) {
-        ids.add(id);
-      }
-    }
-    const first = ids.values().next().value;
-    if (first) return first;
-  }
-  return undefined;
-}
-
-/** Read and parse the relay meta file over ssh. */
-async function sshReadRelayMeta(
-  target: SshTarget,
-  containerId: string,
-  log: (msg: string) => void,
-): Promise<
-  | { port: number; hostNodePath: string; containerPort?: number; installPath?: string }
-  | undefined
-> {
-  const uidRes = await sshExec(target, "id -u", log);
-  const uid = uidRes.status === 0 ? parseInt(uidRes.stdout.trim(), 10) : NaN;
-  if (!Number.isInteger(uid) || uid < 0) return undefined;
-  const base = relayBaseDir(uid);
-  const metaFile = `${base}/relay-${relayFileStem(containerId)}.meta.json`;
-  // Only read a plain 0600 meta file inside a plain 0700 dir owned by the
-  // remote user; anything else is not ours.
-  const check = [
-    `d=${shQuote(base)}`,
-    `f=${shQuote(metaFile)}`,
-    `[ -d "$d" ] && [ ! -L "$d" ] && [ -O "$d" ] || exit 1`,
-    `[ "$(ls -ld "$d" | cut -c1-10)" = "drwx------" ] || exit 1`,
-    `[ -f "$f" ] && [ ! -L "$f" ] && [ -O "$f" ] || exit 1`,
-    `[ "$(ls -l "$f" | cut -c1-10)" = "-rw-------" ] || exit 1`,
-    `cat "$f"`,
-  ].join("\n");
-  const result = await sshExec(target, check, log);
-  if (result.status !== 0 || !result.stdout.trim()) return undefined;
-  try {
-    const parsed = JSON.parse(result.stdout) as {
-      port?: unknown;
-      nodePath?: unknown;
-      containerPort?: unknown;
-      installPath?: unknown;
-    };
-    if (typeof parsed.nodePath !== "string" || !parsed.nodePath.trim()) {
-      return undefined;
-    }
-    if (!parsed.nodePath.trim().startsWith("/")) return undefined;
-    const port = Number(parsed.port);
-    if (!Number.isFinite(port) || port <= 0) return undefined;
-    const containerPort =
-      typeof parsed.containerPort === "number" && parsed.containerPort > 0
-        ? parsed.containerPort
-        : undefined;
-    const installPath =
-      typeof parsed.installPath === "string" && parsed.installPath.trim()
-        ? parsed.installPath.trim()
-        : undefined;
-    return {
-      port,
-      hostNodePath: parsed.nodePath.trim(),
-      containerPort,
-      installPath,
-    };
-  } catch {
-    return undefined;
-  }
-}
-
-/** Read the container's connection token over ssh. */
-async function sshReadConnectionToken(
-  target: SshTarget,
-  containerId: string,
-  installPath: string,
-  log: (msg: string) => void,
-): Promise<string | undefined> {
-  const tokenPath = `${installPath}/connection-token`;
-  const result = await sshExec(
-    target,
-    `docker exec ${shQuote(containerId)} cat ${shQuote(tokenPath)}`,
-    log,
-  );
-  if (result.status !== 0) return undefined;
-  const token = result.stdout.trim();
-  return token || undefined;
-}
-
-/** Run a command on the SSH host via the ExecServer; capture stdout. */
-async function execOnServer(
-  execServer: ExecServerLike,
-  command: string,
-  args: string[],
-  log: (msg: string) => void,
-): Promise<{ stdout: string; status: number }> {
-  if (typeof execServer.spawn !== "function") {
-    throw new Error("ExecServer has no spawn");
-  }
-  const spawned = (await execServer.spawn(command, args)) as {
-    stdout: { onDidReceiveMessage(cb: (d: Uint8Array) => void): void };
-    stderr: { onDidReceiveMessage(cb: (d: Uint8Array) => void): void };
-    onExit: Promise<{ status: number; message?: string }>;
-  };
-  const outChunks: Uint8Array[] = [];
-  const errChunks: Uint8Array[] = [];
-  spawned.stdout.onDidReceiveMessage((d) => outChunks.push(d));
-  spawned.stderr.onDidReceiveMessage((d) => errChunks.push(d));
-  const exit = await spawned.onExit;
-  const stdout = Buffer.concat(outChunks).toString("utf-8");
-  const stderr = Buffer.concat(errChunks).toString("utf-8").trim();
-  log(
-    `[proxy] exec ${command} ${args.join(" ")} -> status=${exit.status} stdout=${stdout.length}b stderr=${stderr.slice(0, 200)}`,
-  );
-  return { stdout, status: exit.status };
-}
-
-/** Read the container's connection token via the ExecServer. */
-async function readConnectionTokenViaExecServer(
-  execServer: ExecServerLike,
-  containerId: string,
-  installPath: string,
-  log: (msg: string) => void,
-): Promise<string | undefined> {
-  const tokenPath = `${installPath}/connection-token`;
-  const result = await execOnServer(
-    execServer,
-    "docker",
-    ["exec", containerId, "cat", tokenPath],
-    log,
-  );
-  if (result.status !== 0) return undefined;
-  const token = result.stdout.trim();
-  return token || undefined;
-}
-
 /**
- * Parse the production State 4 proxy payload from an authority id.
+ * Parse the devcontainer-over-SSH payload from an authority id.
  *
- * The id is the hex-decoded JSON object produced by the workspace-side
- * extension (running on the SSH host) when it starts the relay daemon and
- * builds the authority for the new container window. Returns undefined if the
- * id isn't a JSON object with `proxy: true` and the required SSH/workspace
- * fields, so the resolver can fall through to the local Docker path for
- * States 1-3. `relayPort`/`connectionToken` are populated only for legacy
- * payloads; new payloads omit them.
+ * Two shapes are accepted:
+ * - `{v: 1, hostWorkspacePath, workspacePath, via}`: current. `via` is the
+ *   parent remote authority, carried verbatim so any remote-ssh scheme works.
+ * - `{proxy: true, sshHost, sshUser, sshPort, hostWorkspacePath, workspacePath}`:
+ *   legacy. The parent is rebuilt as `ssh-remote+<hex>`.
  *
- * Field names match `ProxyAuthorityInfo` (src/remote/containerProxy.ts) so
- * the workspace-side serialization and apex-side deserialization share one
- * typed contract.
+ * Returns undefined if the id isn't one of these, so the resolver falls
+ * through to the local Docker path.
  */
-function tryParseProxyPayload(id: string): ProxyAuthorityInfo | undefined {
+function tryParseProxyPayload(id: string): StableProxyPayload | undefined {
   if (!id.startsWith("{")) return undefined;
   let parsed: Record<string, unknown>;
   try {
@@ -1322,63 +1063,97 @@ function tryParseProxyPayload(id: string): ProxyAuthorityInfo | undefined {
   } catch {
     return undefined;
   }
-  if (parsed.proxy !== true) return undefined;
-  if (typeof parsed.sshHost !== "string") return undefined;
-  if (typeof parsed.sshUser !== "string") return undefined;
+  const isV1 = parsed.v === 1;
+  if (!isV1 && parsed.proxy !== true) return undefined;
   if (typeof parsed.workspacePath !== "string") return undefined;
-  // relayPort + connectionToken are legacy-only. New payloads omit them and
-  // the resolver discovers both at resolve time.
-  const relayPort =
-    typeof parsed.relayPort === "number" && parsed.relayPort > 0
-      ? parsed.relayPort
-      : undefined;
-  const connectionToken =
-    typeof parsed.connectionToken === "string"
-      ? parsed.connectionToken
-      : undefined;
-  // sshPort defaults to 22 for payloads encoded before this field existed.
-  const sshPort =
-    typeof parsed.sshPort === "number" && parsed.sshPort > 0
-      ? parsed.sshPort
-      : 22;
-  // Reject a host, user, or port ssh would read as an option before it can
-  // reach the tunnel or the exec path.
-  validateSshTarget({ host: parsed.sshHost, user: parsed.sshUser, port: sshPort });
-  // hostWorkspacePath + sshAuthority are optional (added later).
   const hostWorkspacePath =
     typeof parsed.hostWorkspacePath === "string"
       ? parsed.hostWorkspacePath
       : "";
-  const sshAuthority =
-    typeof parsed.sshAuthority === "string" ? parsed.sshAuthority : "";
-  // containerId / containerPort / installPath are optional (added with the
-  // apex-side relay heal). Older payloads omit them; the heal is a no-op.
-  const containerId =
-    typeof parsed.containerId === "string" ? parsed.containerId : undefined;
-  const containerPort =
-    typeof parsed.containerPort === "number" && parsed.containerPort > 0
-      ? parsed.containerPort
-      : undefined;
-  const installPath =
-    typeof parsed.installPath === "string" ? parsed.installPath : undefined;
-  const configFile =
-    typeof parsed.configFile === "string" ? parsed.configFile : undefined;
+
+  if (isV1) {
+    if (typeof parsed.via !== "string" || !parsed.via) return undefined;
+    return {
+      v: 1,
+      via: parsed.via,
+      hostWorkspacePath,
+      workspacePath: parsed.workspacePath,
+      ...(typeof parsed.containerId === "string" && parsed.containerId
+        ? { containerId: parsed.containerId }
+        : {}),
+    };
+  }
+
+  if (typeof parsed.sshHost !== "string") return undefined;
+  if (typeof parsed.sshUser !== "string") return undefined;
+  const sshPort =
+    typeof parsed.sshPort === "number" && parsed.sshPort > 0
+      ? parsed.sshPort
+      : 22;
   return {
-    proxy: true,
     sshHost: parsed.sshHost,
     sshUser: parsed.sshUser,
     sshPort,
-    relayPort,
-    connectionToken,
-    workspacePath: parsed.workspacePath,
     hostWorkspacePath,
-    sshAuthority,
-    containerId,
-    containerPort,
-    installPath,
-    configFile,
+    workspacePath: parsed.workspacePath,
   };
 }
+
+/**
+ * Parent remote authority for a payload: carried in `via`, or rebuilt from the
+ * legacy SSH endpoint fields.
+ */
+function parentAuthorityOf(proxy: StableProxyPayload): string | undefined {
+  if (proxy.via) return proxy.via;
+  if (!proxy.sshHost) return undefined;
+  const json = JSON.stringify({
+    hostName: proxy.sshHost,
+    user: proxy.sshUser,
+    port: proxy.sshPort,
+  });
+  return `ssh-remote+${Buffer.from(json, "utf-8").toString("hex")}`;
+}
+
+/**
+ * Read the container's connection token through the ExecServer. The token
+ * lives at `<installPath>/connection-token`, and `installPath` is the parent
+ * of the container node path.
+ */
+async function readContainerToken(
+  execServer: ExecServerLike,
+  containerId: string | undefined,
+  nodePath: string | undefined,
+  log: (msg: string) => void,
+  dockerPath?: string,
+): Promise<string | undefined> {
+  if (!containerId || !nodePath) return undefined;
+  if (typeof execServer.spawn !== "function") {
+    log("[resolve] ExecServer has no spawn; cannot read token");
+    return undefined;
+  }
+  const tokenFile = `${path.posix.dirname(nodePath)}/connection-token`;
+  try {
+    const spawned = await execServer.spawn(dockerPath ?? getDockerPath(), [
+      "exec",
+      containerId,
+      "cat",
+      tokenFile,
+    ]);
+    const chunks: Uint8Array[] = [];
+    spawned.stdout.onDidReceiveMessage((d) => chunks.push(d));
+    spawned.stderr.onDidReceiveMessage(() => {});
+    const exit = await spawned.onExit;
+    const token = Buffer.concat(chunks).toString("utf-8").trim();
+    log(`[resolve] token read status=${exit.status} len=${token.length}`);
+    return exit.status === 0 && token ? token : undefined;
+  } catch (err: unknown) {
+    log(
+      `[resolve] token read failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return undefined;
+  }
+}
+
 
 /**
  * Register the remote authority resolver with the VS Code API.
@@ -1394,11 +1169,12 @@ export function registerAuthorityResolver(
   context: vscode.ExtensionContext,
   resolver: RemoteAuthorityResolver,
 ): void {
+
   const disposable = (vscode.workspace as any).registerRemoteAuthorityResolver(
     "artizo-container",
     {
-      resolve(authority: string): Thenable<any> {
-        return resolver.resolve(authority).then((result) => {
+      resolve(authority: string, context?: ResolveContext): Thenable<any> {
+        return resolver.resolve(authority, context).then((result) => {
           if (result.type === "error") {
             throw (vscode as any).RemoteAuthorityResolverError.NotAvailable(
               result.message,
@@ -1413,7 +1189,7 @@ export function registerAuthorityResolver(
         });
       },
       getCanonicalURI(uri: vscode.Uri): vscode.Uri {
-        return uri;
+        return resolver.getCanonicalURI(uri);
       },
     },
   );
@@ -1423,8 +1199,8 @@ export function registerAuthorityResolver(
   const disposable2 = (vscode.workspace as any).registerRemoteAuthorityResolver(
     "attached-container",
     {
-      resolve(authority: string): Thenable<any> {
-        return resolver.resolve(authority).then((result) => {
+      resolve(authority: string, context?: ResolveContext): Thenable<any> {
+        return resolver.resolve(authority, context).then((result) => {
           if (result.type === "error") {
             throw (vscode as any).RemoteAuthorityResolverError.NotAvailable(
               result.message,
@@ -1439,7 +1215,7 @@ export function registerAuthorityResolver(
         });
       },
       getCanonicalURI(uri: vscode.Uri): vscode.Uri {
-        return uri;
+        return resolver.getCanonicalURI(uri);
       },
     },
   );

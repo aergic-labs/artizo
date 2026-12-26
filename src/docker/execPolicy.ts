@@ -19,6 +19,7 @@
 
 import * as vscode from "vscode";
 import { execFilePromise } from "../utils/dockerUtils.js";
+import { getActiveExecServer } from "../remote/execServerCache";
 
 export type RuntimeKind = "docker" | "wslc";
 
@@ -35,7 +36,18 @@ export function configureRuntimeKind(kind: RuntimeKind): void {
 }
 
 export function isWslcRuntime(): boolean {
+  if (getActiveExecServer()) return false;
   return _runtimeKind === "wslc";
+}
+
+/**
+ * Legacy Docker builder opt-in (setting artizo.useLegacyBuilder). Read live
+ * like the docker paths. Applies to every build, not just Compose.
+ */
+export function isLegacyBuilderEnabled(): boolean {
+  return vscode.workspace
+    .getConfiguration("artizo")
+    .get<boolean>("useLegacyBuilder", false);
 }
 
 /**
@@ -44,7 +56,7 @@ export function isWslcRuntime(): boolean {
  * JSON object per line; parseContainerList/JSON.parse handle either.
  */
 export function listJsonFormat(): string {
-  return _runtimeKind === "wslc" ? "json" : "{{json .}}";
+  return isWslcRuntime() ? "json" : "{{json .}}";
 }
 
 /** Active runtime binary path. Reads live so setting changes take effect
@@ -52,6 +64,11 @@ export function listJsonFormat(): string {
  *  docker path. */
 export function getDockerPath(): string {
   const config = vscode.workspace.getConfiguration("artizo");
+  // Remote window: docker runs on the SSH host via the ExecServer, so use the
+  // remote path, not the apex's.
+  if (getActiveExecServer()) {
+    return config.get<string>("dockerRemotePath", "docker");
+  }
   if (isWslcRuntime()) {
     return config.get<string>("wslcPath", "wslc");
   }

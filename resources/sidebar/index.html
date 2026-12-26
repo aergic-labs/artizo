@@ -16,6 +16,7 @@
     <div id="boot">Loading…</div>
     <div id="root">
       <div class="panel active" id="panel-config">
+        <div id="host-info"></div>
         <div id="status-bar"></div>
         <div class="command-list" id="command-list"></div>
         <div class="accordion-group">
@@ -161,11 +162,9 @@
                     <div id="port-list"></div>
                     <div class="add-row">
                       <input
-                        type="number"
+                        type="text"
                         id="port-input"
-                        placeholder="Port"
-                        min="1"
-                        max="65535"
+                        placeholder="Port or host:port"
                       />
                       <input
                         type="text"

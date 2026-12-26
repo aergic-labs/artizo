@@ -162,6 +162,20 @@ const BOB_CONFIG: ForkConfig = {
   hasAuthFiles: false,
 };
 
+const CURSOR_CONFIG: ForkConfig = {
+  name: "Cursor",
+  dataFolderName: ".cursor",
+  serverDataFolderName: ".cursor-server",
+  serverApplicationName: "cursor-server",
+  argvDataFolderNames: [".cursor"],
+  remoteExtensionsDirs: [".cursor-server/extensions"],
+  needsArgvPatch: true,
+  additionalDockerRunArgs: [],
+  serverInstallRoot: "/tmp",
+  needsHomeSymlink: false,
+  hasAuthFiles: false,
+};
+
 function detectFork(): ForkConfig {
   try {
     const product = readProductJson();
@@ -174,6 +188,7 @@ function detectFork(): ForkConfig {
       return DEVIN_CONFIG;
     if (name.includes("antigravity")) return ANTIGRAVITY_CONFIG;
     if (name.includes("qoder")) return QODER_CONFIG;
+    if (name.includes("cursor")) return CURSOR_CONFIG;
     if (name.includes("kiro")) return KIRO_CONFIG;
     if (name.includes("bob")) return BOB_CONFIG;
   } catch {
@@ -300,6 +315,8 @@ export class VSCodiumAdapter implements IPlatformAdapter {
         return { url: this.antigravityDownloadUrl(commit, quality, targetArch), type: "auto" };
       case QODER_CONFIG:
         return { url: this.qoderDownloadUrl(commit, targetArch), type: "auto" };
+      case CURSOR_CONFIG:
+        return { url: this.cursorDownloadUrl(commit, targetArch), type: "auto" };
       case KIRO_CONFIG:
         return { url: this.kiroDownloadUrl(commit, targetArch), type: "auto" };
       case VSCODE_OSS_CONFIG:
@@ -363,6 +380,13 @@ export class VSCodiumAdapter implements IPlatformAdapter {
     return `${QODER_CDN_BASE}/server/${version}/${commit}/qoder-reh-linux-${arch}-${version}.tar.gz`;
   }
 
+  private cursorDownloadUrl(commit: string, arch: string): string {
+    // Fallback only: Cursor's product.json ships a serverDownloadUrlTemplate
+    // that url.ts uses first. This matches it so a user override or a
+    // product.json without the template still resolves.
+    return `https://cursor.blob.core.windows.net/remote-releases/${commit}/vscode-reh-linux-${arch}.tar.gz`;
+  }
+
   private kiroDownloadUrl(commit: string, arch: string): string {
     // Reached only when neither user setting nor product.json provides a
     // template. Kiro's product.json ships no serverDownloadUrlTemplate, so
@@ -422,24 +446,6 @@ export class VSCodiumAdapter implements IPlatformAdapter {
 
   getAdditionalDockerRunArgs(): string[] {
     return this.fork.additionalDockerRunArgs;
-  }
-
-  getRemoteExtensionsDirCandidates(): string[] {
-    // Derive from product.json serverDataFolderName if available (Bob
-    // ships it); otherwise use the fork's configured server dir.
-    const serverFolder = this.readProductField("serverDataFolderName");
-    if (serverFolder) {
-      return [`${serverFolder}/extensions`];
-    }
-    return this.fork.remoteExtensionsDirs;
-  }
-
-  getApexExtensionsDir(): string {
-    return path.join(
-      os.homedir(),
-      this.fork.hostDataFolderName ?? this.fork.dataFolderName,
-      "extensions",
-    );
   }
 
   getServerInstallRoot(): string {
@@ -514,6 +520,9 @@ export class VSCodiumAdapter implements IPlatformAdapter {
         return { checksumMethod: "sidecar", checksumAlgo: "md5" };
       case QODER_CONFIG:
         return { checksumMethod: "sidecar", checksumAlgo: "md5" };
+      case CURSOR_CONFIG:
+        // Cursor publishes no sidecar or manifest for the REH tarball.
+        return {};
       case DEVIN_CONFIG:
         return {
           checksumMethod: "manifest",

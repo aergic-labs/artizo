@@ -64,6 +64,28 @@ describe("formatProvisionFailure", () => {
     expect(out).toContain("[stderr]\nERR");
     expect(out).toContain("[stdout]\nSTD");
   });
+
+  it("hints at the compose builder options for the fs.read entitlement error", () => {
+    const err = containerErrorLike({
+      message: "An error occurred building the Docker Compose images.",
+      originalError: {
+        cmdOutput:
+          'additional privileges requested: pass "--allow=fs.read=/tmp/x/Dockerfile-with-features" to grant requested privileges',
+      },
+    });
+    const out = formatProvisionFailure(err, "Build failed");
+    expect(out).toContain("[hint]");
+    expect(out).toContain("artizo.useLegacyBuilder");
+    expect(out).toContain("Update Docker Compose");
+  });
+
+  it("adds no hint for unrelated failures", () => {
+    const out = formatProvisionFailure(
+      containerErrorLike({ message: "boom" }),
+      "Build failed",
+    );
+    expect(out).not.toContain("[hint]");
+  });
 });
 
 describe("ProvisionFailedError", () => {

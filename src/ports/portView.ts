@@ -22,6 +22,7 @@ export interface IPortForwarderView {
     localPort?: number,
     label?: string,
     source?: "user" | "config" | "auto-detected",
+    containerHost?: string,
   ): Promise<ForwardedPort>;
   unforwardPort(containerPort: number): Promise<void>;
   getForwardedPorts(): ForwardedPort[];
@@ -32,9 +33,12 @@ export interface IPortForwarderView {
 /** Tree item representing a single forwarded port in the Ports view. */
 export class PortTreeItem extends vscode.TreeItem {
   constructor(public readonly port: ForwardedPort) {
+    const target = port.containerHost
+      ? `${port.containerHost}:${port.containerPort}`
+      : `${port.containerPort}`;
     const label = port.label
-      ? `${port.label} (${port.containerPort}→${port.localPort})`
-      : `${port.containerPort}→${port.localPort}`;
+      ? `${port.label} (${target}→${port.localPort})`
+      : `${target}→${port.localPort}`;
 
     super(label, vscode.TreeItemCollapsibleState.None);
 
@@ -52,6 +56,9 @@ function buildTooltip(port: ForwardedPort): string {
     `Protocol: ${port.protocol}`,
     `Source: ${port.source}`,
   ];
+  if (port.containerHost) {
+    lines.splice(1, 0, `Container Host: ${port.containerHost}`);
+  }
   if (port.label) {
     lines.unshift(`Label: ${port.label}`);
   }
@@ -107,7 +114,7 @@ export class PortViewProvider implements vscode.TreeDataProvider<ForwardedPort> 
       showCollapseAll: false,
     });
 
-    context.subscriptions.push(treeView);
+    context.subscriptions.push(treeView, provider);
 
     // Register commands for port actions
     context.subscriptions.push(

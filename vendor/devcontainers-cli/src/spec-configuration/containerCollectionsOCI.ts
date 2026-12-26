@@ -1,14 +1,12 @@
-import path from 'path';
 import * as semver from 'semver';
-import * as tar from 'tar';
 import * as jsonc from 'jsonc-parser';
 import * as crypto from 'crypto';
 
 import { Log, LogLevel } from '../spec-utils/log';
-import { isLocalFile, mkdirpLocal, readLocalFile, writeLocalFile } from '../spec-utils/pfs';
+import { OpsHost, fileOps } from '../spec-utils/fileOps';
 import { requestEnsureAuthenticated } from './httpOCIRegistry';
 import { GoARCH, GoOS, PlatformInfo } from '../spec-common/commonUtils';
-import { OCIAuthDiagnostics } from '../spec-common/ociAuth';
+import { OCIAuthDiagnostics, OCIAuthLookupKind } from '../spec-common/ociAuth';
 
 export const DEVCONTAINER_MANIFEST_MEDIATYPE = 'application/vnd.devcontainers';
 export const DEVCONTAINER_TAR_LAYER_MEDIATYPE = 'application/vnd.devcontainers.layer.v1+tar';
@@ -22,6 +20,9 @@ export interface CommonParams {
 	allowedCrossOriginAuthHosts?: string[];
 	ociAuthHardening?: boolean;
 	ociAuthDiagnostics: OCIAuthDiagnostics;
+	ociAuthLookupKind: OCIAuthLookupKind;
+	/** Target host for downloaded content. Absent = local. */
+	cliHost?: OpsHost;
 }
 
 // Represents the unique OCI identifier for a Feature or Template.
@@ -532,9 +533,9 @@ export async function getBlob(params: CommonParams, url: string, ociCacheDir: st
 	// TODO: Seeking might be needed if the size is too large.
 
 	const { output } = params;
+	const ops = fileOps(params.cliHost);
 	try {
-		await mkdirpLocal(ociCacheDir);
-		const tempTarballPath = path.join(ociCacheDir, 'blob.tar');
+		await ops.mkdirp(ociCacheDir);
 
 		const headers = {
 			'Accept': 'application/vnd.oci.image.manifest.v1+json',
@@ -563,8 +564,7 @@ export async function getBlob(params: CommonParams, url: string, ociCacheDir: st
 			throw new Error(`Digest did not match for ${ociRef.resource}.`);
 		}
 
-		await mkdirpLocal(destCachePath);
-		await writeLocalFile(tempTarballPath, resBody);
+		await ops.mkdirp(destCachePath);
 
 		// https://github.com/devcontainers/spec/blob/main/docs/specs/devcontainer-templates.md#the-optionalpaths-property
 		const directoriesToOmit = omitDuringExtraction.filter(f => f.endsWith('/*')).map(f => f.slice(0, -1));
@@ -576,32 +576,19 @@ export async function getBlob(params: CommonParams, url: string, ociCacheDir: st
 			output.write(`Dirs to omit : '${directoriesToOmit.join(', ')}'`, LogLevel.Info);
 		}
 
-		const files: string[] = [];
-		await tar.x(
-			{
-				file: tempTarballPath,
-				cwd: destCachePath,
-				filter: (tPath, stat) => {
-					const entryType = 'type' in stat ? stat.type : (stat.isFile() ? 'File' : stat.isDirectory() ? 'Directory' : 'Other');
-					output.write(`Testing '${tPath}'(${entryType})`, LogLevel.Trace);
-					const cleanedPath = tPath
-						.replace(/\\/g, '/')
-						.replace(/^\.\//, '');
+		const files = await ops.extractTarball(resBody, destCachePath, (tPath, kind) => {
+			output.write(`Testing '${tPath}'(${kind})`, LogLevel.Trace);
+			const cleanedPath = tPath
+				.replace(/\\/g, '/')
+				.replace(/^\.\//, '');
 
-					if (filesToOmit.includes(cleanedPath) || directoriesToOmit.some(d => cleanedPath.startsWith(d))) {
-						output.write(`  Omitting '${tPath}'`, LogLevel.Trace);
-						return false; // Skip
-					}
-
-					const isFile = 'type' in stat ? stat.type === 'File' : stat.isFile();
-					if (isFile) {
-						files.push(tPath);
-					}
-
-					return true; // Keep
-				}
+			if (filesToOmit.includes(cleanedPath) || directoriesToOmit.some(d => cleanedPath.startsWith(d))) {
+				output.write(`  Omitting '${tPath}'`, LogLevel.Trace);
+				return false; // Skip
 			}
-		);
+
+			return true; // Keep
+		});
 		output.write('Files extracted from blob: ' + files.join(', '), LogLevel.Trace);
 
 		// No 'metadataFile' to look for.
@@ -610,19 +597,12 @@ export async function getBlob(params: CommonParams, url: string, ociCacheDir: st
 		}
 
 		// Attempt to extract 'metadataFile'
-		await tar.x(
-			{
-				file: tempTarballPath,
-				cwd: ociCacheDir,
-				filter: (tPath, _) => {
-					return tPath === `./${metadataFile}`;
-				}
-			});
-		const pathToMetadataFile = path.join(ociCacheDir, metadataFile);
+		await ops.extractTarball(resBody, ociCacheDir, (tPath) => tPath === `./${metadataFile}`);
+		const pathToMetadataFile = ops.path.join(ociCacheDir, metadataFile);
 		let metadata = undefined;
-		if (await isLocalFile(pathToMetadataFile)) {
+		if (await ops.isFile(pathToMetadataFile)) {
 			output.write(`Found metadata file '${metadataFile}' in blob`, LogLevel.Trace);
-			metadata = jsonc.parse((await readLocalFile(pathToMetadataFile)).toString());
+			metadata = jsonc.parse((await ops.readFile(pathToMetadataFile)).toString());
 		}
 
 		return {

@@ -37,7 +37,7 @@
 #   OVSX_PAT environment variable (Personal Access Token from open-vsx.org)
 #   Publisher namespace claimed on Open VSX (one-time setup)
 
-.PHONY: setup check lint typecheck test test-all test-coverage coverage build package package-kiro package-vscodium release-manual publish-manual clean distclean sync-shared vscodium-versions
+.PHONY: setup check lint typecheck test test-all test-coverage coverage build package package-kiro package-vscodium release-manual publish-manual clean distclean sync-shared vscodium-versions exec-wrapper exec-wrapper-vet
 
 # ── Sentinel files ─────────────────────────────────────────────
 
@@ -60,17 +60,11 @@ SHARED_FROM_ZYGOS := \
   src/remote/vscodiumFeed.ts:src/remote/vscodiumFeed.ts \
   src/remote/download.ts:src/remote/download.ts \
   src/remote/folderHistory.ts:src/remote/folderHistory.ts \
-  src/ssh/askpassCache.ts:src/ssh/askpassCache.ts \
-  src/ssh/askpassServer.ts:src/ssh/askpassServer.ts \
-  src/common/temp.ts:src/common/temp.ts \
   src/common/appDirs.ts:src/common/appDirs.ts \
   src/webviews/serverDownloadPanel.ts:src/webviews/serverDownloadPanel.ts \
   resources/serverDownload/app.js:resources/serverDownload/app.js \
   resources/serverDownload/index.html:resources/serverDownload/index.html \
   resources/serverDownload/styles.css:resources/serverDownload/styles.css \
-  scripts/askpass/askpass.sh:scripts/askpass/askpass.sh \
-  scripts/askpass/askpass.cmd:scripts/askpass/askpass.cmd \
-  scripts/askpass/askpass-main.js:scripts/askpass/askpass-main.js \
   vendor/node-dirty/dirty.d.ts:vendor/node-dirty/dirty.d.ts \
   scripts/download-vscodium-versions.mjs:scripts/download-vscodium-versions.mjs \
   test/unit/checksum.test.ts:test/unit/checksum.test.ts \
@@ -78,15 +72,11 @@ SHARED_FROM_ZYGOS := \
   test/unit/url.test.ts:test/unit/url.test.ts \
   test/unit/folderHistory.test.ts:test/unit/folderHistory.test.ts \
   test/unit/vscodiumFeed.test.ts:test/unit/vscodiumFeed.test.ts \
-  test/unit/askpassCache.test.ts:test/unit/askpassCache.test.ts \
-  test/unit/askpass.test.ts:test/unit/askpass.test.ts \
-  test/unit/temp.test.ts:test/unit/temp.test.ts \
-  test/unit/temp.retry.test.ts:test/unit/temp.retry.test.ts \
   test/unit/forkTemplates.test.ts:test/unit/forkTemplates.test.ts \
   test/unit/mergeConfig.test.ts:test/unit/mergeConfig.test.ts
 
 # Change this to update the vendored CLI. make does the rest.
-VENDOR_CLI_VERSION := v0.90.0
+VENDOR_CLI_VERSION := v0.91.0
 
 # ── Auto-setup (Make resolves these via file timestamps) ───────
 
@@ -118,7 +108,7 @@ setup: $(VENDOR_CLI)
 check: $(NODE_MODULES) $(VENDOR_CLI) $(VENDOR_NM) check-shared-drift lint test-all
 	@echo "=== All checks passed ==="
 
-lint:
+lint: exec-wrapper-vet
 	npm run lint
 
 typecheck:
@@ -146,18 +136,31 @@ coverage:
 
 # ── Build ──────────────────────────────────────────────────────
 
-build: $(NODE_MODULES) $(VENDOR_CLI) $(VENDOR_NM) typecheck
+# Cross-compile the remote exec wrapper (Go). Source in go/exec-wrapper/,
+# binaries land in tools/exec-wrapper/ (gitignored, shipped in the VSIX).
+exec-wrapper:
+	mkdir -p tools/exec-wrapper
+	cd go/exec-wrapper && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o ../../tools/exec-wrapper/exec-wrapper-linux-x64 .
+	cd go/exec-wrapper && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o ../../tools/exec-wrapper/exec-wrapper-linux-arm64 .
+	cd go/exec-wrapper && CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -ldflags="-s -w" -o ../../tools/exec-wrapper/exec-wrapper-darwin-x64 .
+	cd go/exec-wrapper && CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags="-s -w" -o ../../tools/exec-wrapper/exec-wrapper-darwin-arm64 .
+
+# go vet on the exec wrapper source. Runs on `make lint`/`make check`.
+exec-wrapper-vet:
+	cd go/exec-wrapper && go vet ./...
+
+build: $(NODE_MODULES) $(VENDOR_CLI) $(VENDOR_NM) typecheck exec-wrapper-vet exec-wrapper
 	npm run build
 	@echo "Bundle built in dist/. Run 'make package' to create VSIX files."
 
-package: $(NODE_MODULES) $(VENDOR_CLI) $(VENDOR_NM) check-shared-drift
+package: $(NODE_MODULES) $(VENDOR_CLI) $(VENDOR_NM) check-shared-drift exec-wrapper
 	npm run package:kiro
 	npm run package:vscodium
 
-package-kiro: $(NODE_MODULES) $(VENDOR_CLI) $(VENDOR_NM) check-shared-drift
+package-kiro: $(NODE_MODULES) $(VENDOR_CLI) $(VENDOR_NM) check-shared-drift exec-wrapper
 	npm run package:kiro
 
-package-vscodium: $(NODE_MODULES) $(VENDOR_CLI) $(VENDOR_NM) check-shared-drift
+package-vscodium: $(NODE_MODULES) $(VENDOR_CLI) $(VENDOR_NM) check-shared-drift exec-wrapper
 	npm run package:vscodium
 
 # ── Release ────────────────────────────────────────────────────
@@ -191,6 +194,17 @@ publish-manual: package
 # no fail) when ../zygos exists and any shared file differs from the
 # zygos source. Silent when ../zygos is absent (customers building from
 # source without zygos checked out alongside).
+#
+# Comparison ignores CR-at-EOL when the local diff supports it. Committed
+# content is LF (`* text=auto eol=lf`), but a Windows checkout can still
+# materialize CRLF in one tree, which plain cmp reports as drift. Files whose
+# last line has no newline (src/common/appDirs.ts) are not covered.
+DIFF_STRIP_CR := $(shell diff --strip-trailing-cr -q /dev/null /dev/null >/dev/null 2>&1 && echo yes)
+ifeq ($(DIFF_STRIP_CR),yes)
+SAME_FILE := diff --strip-trailing-cr -q
+else
+SAME_FILE := cmp -s
+endif
 
 sync-shared:
 	@for pair in $(SHARED_FROM_ZYGOS); do \
@@ -200,7 +214,7 @@ sync-shared:
       echo "  MISSING ../zygos/$$src" >&2; \
       exit 1; \
     fi; \
-    if ! cmp -s "../zygos/$$src" "$$dst"; then \
+    if ! $(SAME_FILE) "../zygos/$$src" "$$dst" >/dev/null 2>&1; then \
       mkdir -p "$$(dirname "$$dst")"; \
       cp "../zygos/$$src" "$$dst"; \
       echo "  updated $$dst"; \
@@ -214,7 +228,7 @@ check-shared-drift:
     for pair in $(SHARED_FROM_ZYGOS); do \
       src=$${pair%%:*}; \
       dst=$${pair##*:}; \
-      if [ -f "../zygos/$$src" ] && ! cmp -s "../zygos/$$src" "$$dst"; then \
+      if [ -f "../zygos/$$src" ] && ! $(SAME_FILE) "../zygos/$$src" "$$dst" >/dev/null 2>&1; then \
         echo "  DRIFT: $$dst differs from ../zygos/$$src (run 'make sync-shared')" >&2; \
         drifted=1; \
       fi; \
@@ -241,7 +255,7 @@ vscodium-versions:
 
 clean:
 	rm -f artizo-*.vsix
-	rm -rf dist coverage
+	rm -rf dist coverage tools/exec-wrapper
 
 distclean: clean
 	rm -rf node_modules

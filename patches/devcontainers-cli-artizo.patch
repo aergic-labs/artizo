@@ -1,0 +1,1116 @@
+diff --git a/vendor/devcontainers-cli/src/spec-common/cliHost.ts b/vendor/devcontainers-cli/src/spec-common/cliHost.ts
+index 294f8be..5a34ba7 100644
+--- a/vendor/devcontainers-cli/src/spec-common/cliHost.ts
++++ b/vendor/devcontainers-cli/src/spec-common/cliHost.ts
+@@ -6,6 +6,7 @@
+ import * as path from 'path';
+ import * as net from 'net';
+ import * as os from 'os';
++import { AsyncLocalStorage } from 'node:async_hooks';
+ 
+ import { readLocalFile, writeLocalFile, mkdirpLocal, isLocalFile, renameLocal, readLocalDir, isLocalFolder } from '../spec-utils/pfs';
+ import { URI } from 'vscode-uri';
+@@ -54,7 +55,39 @@ export enum FileTypeBitmask {
+ 	SymbolicLink = 64
+ }
+ 
++// Artizo patch: run the CLI against an injected (remote) CLIHost. Uses
++// AsyncLocalStorage so concurrent local/remote workflows don't clobber each
++// other. Vendored files are tracked in this repo; see
++// patches/devcontainers-cli-clihost.patch. If this seam disappears after a
++// vendor update, test/unit/vendorCliHostPatch.test.ts fails.
++const injectedCLIHost = new AsyncLocalStorage<CLIHost>();
++
++export function runWithCLIHost<T>(cliHost: CLIHost, fn: () => T): T {
++	return injectedCLIHost.run(cliHost, fn);
++}
++
++/**
++ * Artizo: the host bound to the current call chain, or undefined when the CLI
++ * runs locally. The file-ops shim (spec-utils/fileOps) reads this so call sites
++ * do not have to thread a host through.
++ */
++export function injectedHost(): CLIHost | undefined {
++	return injectedCLIHost.getStore();
++}
++
++// Artizo: diagnostic sink for which host the CLI ends up with.
++let cliHostLog: ((msg: string) => void) | undefined;
++export function setCLIHostLog(fn: ((msg: string) => void) | undefined) {
++	cliHostLog = fn;
++}
++
+ export async function getCLIHost(localCwd: string, loadNativeModule: <T>(moduleName: string) => Promise<T | undefined>, allowInheritTTY: boolean): Promise<CLIHost> {
++	const injected = injectedCLIHost.getStore();
++	if (injected) {
++		cliHostLog?.(`getCLIHost: injected type=${injected.type} platform=${injected.platform} cwd=${localCwd}`);
++		return injected;
++	}
++	cliHostLog?.(`getCLIHost: LOCAL host (no injection) cwd=${localCwd}`);
+ 	const exec = plainExec(localCwd);
+ 	const ptyExec = await plainPtyExec(localCwd, loadNativeModule, allowInheritTTY);
+ 	return createLocalCLIHostFromExecFunctions(localCwd, exec, ptyExec, connectLocal);
+diff --git a/vendor/devcontainers-cli/src/spec-configuration/containerCollectionsOCI.ts b/vendor/devcontainers-cli/src/spec-configuration/containerCollectionsOCI.ts
+index 729fd33..4770027 100644
+--- a/vendor/devcontainers-cli/src/spec-configuration/containerCollectionsOCI.ts
++++ b/vendor/devcontainers-cli/src/spec-configuration/containerCollectionsOCI.ts
+@@ -1,11 +1,9 @@
+-import path from 'path';
+ import * as semver from 'semver';
+-import * as tar from 'tar';
+ import * as jsonc from 'jsonc-parser';
+ import * as crypto from 'crypto';
+ 
+ import { Log, LogLevel } from '../spec-utils/log';
+-import { isLocalFile, mkdirpLocal, readLocalFile, writeLocalFile } from '../spec-utils/pfs';
++import { OpsHost, fileOps } from '../spec-utils/fileOps';
+ import { requestEnsureAuthenticated } from './httpOCIRegistry';
+ import { GoARCH, GoOS, PlatformInfo } from '../spec-common/commonUtils';
+ import { OCIAuthDiagnostics, OCIAuthLookupKind } from '../spec-common/ociAuth';
+@@ -23,6 +21,8 @@ export interface CommonParams {
+ 	ociAuthHardening?: boolean;
+ 	ociAuthDiagnostics: OCIAuthDiagnostics;
+ 	ociAuthLookupKind: OCIAuthLookupKind;
++	/** Target host for downloaded content. Absent = local. */
++	cliHost?: OpsHost;
+ }
+ 
+ // Represents the unique OCI identifier for a Feature or Template.
+@@ -533,9 +533,9 @@ export async function getBlob(params: CommonParams, url: string, ociCacheDir: st
+ 	// TODO: Seeking might be needed if the size is too large.
+ 
+ 	const { output } = params;
++	const ops = fileOps(params.cliHost);
+ 	try {
+-		await mkdirpLocal(ociCacheDir);
+-		const tempTarballPath = path.join(ociCacheDir, 'blob.tar');
++		await ops.mkdirp(ociCacheDir);
+ 
+ 		const headers = {
+ 			'Accept': 'application/vnd.oci.image.manifest.v1+json',
+@@ -564,8 +564,7 @@ export async function getBlob(params: CommonParams, url: string, ociCacheDir: st
+ 			throw new Error(`Digest did not match for ${ociRef.resource}.`);
+ 		}
+ 
+-		await mkdirpLocal(destCachePath);
+-		await writeLocalFile(tempTarballPath, resBody);
++		await ops.mkdirp(destCachePath);
+ 
+ 		// https://github.com/devcontainers/spec/blob/main/docs/specs/devcontainer-templates.md#the-optionalpaths-property
+ 		const directoriesToOmit = omitDuringExtraction.filter(f => f.endsWith('/*')).map(f => f.slice(0, -1));
+@@ -577,32 +576,19 @@ export async function getBlob(params: CommonParams, url: string, ociCacheDir: st
+ 			output.write(`Dirs to omit : '${directoriesToOmit.join(', ')}'`, LogLevel.Info);
+ 		}
+ 
+-		const files: string[] = [];
+-		await tar.x(
+-			{
+-				file: tempTarballPath,
+-				cwd: destCachePath,
+-				filter: (tPath, stat) => {
+-					const entryType = 'type' in stat ? stat.type : (stat.isFile() ? 'File' : stat.isDirectory() ? 'Directory' : 'Other');
+-					output.write(`Testing '${tPath}'(${entryType})`, LogLevel.Trace);
+-					const cleanedPath = tPath
+-						.replace(/\\/g, '/')
+-						.replace(/^\.\//, '');
+-
+-					if (filesToOmit.includes(cleanedPath) || directoriesToOmit.some(d => cleanedPath.startsWith(d))) {
+-						output.write(`  Omitting '${tPath}'`, LogLevel.Trace);
+-						return false; // Skip
+-					}
+-
+-					const isFile = 'type' in stat ? stat.type === 'File' : stat.isFile();
+-					if (isFile) {
+-						files.push(tPath);
+-					}
+-
+-					return true; // Keep
+-				}
++		const files = await ops.extractTarball(resBody, destCachePath, (tPath, kind) => {
++			output.write(`Testing '${tPath}'(${kind})`, LogLevel.Trace);
++			const cleanedPath = tPath
++				.replace(/\\/g, '/')
++				.replace(/^\.\//, '');
++
++			if (filesToOmit.includes(cleanedPath) || directoriesToOmit.some(d => cleanedPath.startsWith(d))) {
++				output.write(`  Omitting '${tPath}'`, LogLevel.Trace);
++				return false; // Skip
+ 			}
+-		);
++
++			return true; // Keep
++		});
+ 		output.write('Files extracted from blob: ' + files.join(', '), LogLevel.Trace);
+ 
+ 		// No 'metadataFile' to look for.
+@@ -611,19 +597,12 @@ export async function getBlob(params: CommonParams, url: string, ociCacheDir: st
+ 		}
+ 
+ 		// Attempt to extract 'metadataFile'
+-		await tar.x(
+-			{
+-				file: tempTarballPath,
+-				cwd: ociCacheDir,
+-				filter: (tPath, _) => {
+-					return tPath === `./${metadataFile}`;
+-				}
+-			});
+-		const pathToMetadataFile = path.join(ociCacheDir, metadataFile);
++		await ops.extractTarball(resBody, ociCacheDir, (tPath) => tPath === `./${metadataFile}`);
++		const pathToMetadataFile = ops.path.join(ociCacheDir, metadataFile);
+ 		let metadata = undefined;
+-		if (await isLocalFile(pathToMetadataFile)) {
++		if (await ops.isFile(pathToMetadataFile)) {
+ 			output.write(`Found metadata file '${metadataFile}' in blob`, LogLevel.Trace);
+-			metadata = jsonc.parse((await readLocalFile(pathToMetadataFile)).toString());
++			metadata = jsonc.parse((await ops.readFile(pathToMetadataFile)).toString());
+ 		}
+ 
+ 		return {
+diff --git a/vendor/devcontainers-cli/src/spec-configuration/containerFeaturesConfiguration.ts b/vendor/devcontainers-cli/src/spec-configuration/containerFeaturesConfiguration.ts
+index 64c8713..9010a51 100644
+--- a/vendor/devcontainers-cli/src/spec-configuration/containerFeaturesConfiguration.ts
++++ b/vendor/devcontainers-cli/src/spec-configuration/containerFeaturesConfiguration.ts
+@@ -6,14 +6,11 @@
+ import * as jsonc from 'jsonc-parser';
+ import * as path from 'path';
+ import * as URL from 'url';
+-import * as tar from 'tar';
+ import * as crypto from 'crypto';
+ import * as semver from 'semver';
+-import * as os from 'os';
+-import * as fs from 'fs';
+ 
+ import { DevContainerConfig, DevContainerFeature, VSCodeCustomizations } from './configuration';
+-import { mkdirpLocal, readLocalFile, rmLocal, writeLocalFile, cpDirectoryLocal, isLocalFile } from '../spec-utils/pfs';
++import { FileOps, OpsHost, fileOps } from '../spec-utils/fileOps';
+ import { Log, LogLevel, nullLog } from '../spec-utils/log';
+ import { request } from '../spec-utils/httpRequest';
+ import { fetchOCIFeature, tryGetOCIFeatureSet, fetchOCIFeatureManifestIfExistsFromUserIdentifier } from './containerFeaturesOCI';
+@@ -114,7 +111,7 @@ const normalizedMountKeys: Record<string, string> = {
+ };
+ 
+ export function parseMount(str: string): Mount {
+-	return str.split(',')
++	return str.split(/[,;]/)
+ 		.map(s => s.split('='))
+ 		.reduce((acc, [key, value]) => ({ ...acc, [(normalizedMountKeys[key] || key)]: value }), {}) as Mount;
+ }
+@@ -200,6 +197,8 @@ export interface ContainerFeatureInternalParams {
+ 	ociAuthHardening?: boolean;
+ 	ociAuthDiagnostics: OCIAuthDiagnostics;
+ 	ociAuthLookupKind: 'feature';
++	/** Target host for feature staging and the lockfile. Absent = local. */
++	cliHost?: OpsHost;
+ }
+ 
+ // TODO: Move to node layer.
+@@ -387,15 +386,6 @@ const allowedFeatureIdRegex = new RegExp('^[a-zA-Z0-9_-]*$');
+ // }
+ //
+ 
+-const cleanupIterationFetchAndMerge = async (tempTarballPath: string, output: Log) => {
+-	// Non-fatal, will just get overwritten if we don't do the cleaned up.
+-	try {
+-		await rmLocal(tempTarballPath, { force: true });
+-	} catch (e) {
+-		output.write(`Didn't remove temporary tarball from disk with caught exception: ${e?.Message} `, LogLevel.Trace);
+-	}
+-};
+-
+ function getRequestHeaders(params: { env: NodeJS.ProcessEnv; output: Log }, sourceInformation: SourceInformation) {
+ 	const { env, output } = params;
+ 	let headers: { 'user-agent': string; 'Authorization'?: string; 'Accept'?: string } = {
+@@ -478,6 +468,7 @@ function updateFromOldProperties<T extends { features: (Feature & { extensions?:
+ // as well as downloading and merging in remote feature definitions.
+ export async function generateFeaturesConfig(params: ContainerFeatureInternalParams, dstFolder: string, config: DevContainerConfig, additionalFeatures: Record<string, string | boolean | Record<string, string | boolean>>) {
+ 	const { output } = params;
++	const ops = fileOps(params.cliHost);
+ 
+ 	const workspaceRoot = params.cwd;
+ 	output.write(`workspace root: ${workspaceRoot}`, LogLevel.Trace);
+@@ -490,9 +481,9 @@ export async function generateFeaturesConfig(params: ContainerFeatureInternalPar
+ 	let configPath = config.configFilePath && uriToFsPath(config.configFilePath, params.platform);
+ 	output.write(`configPath: ${configPath}`, LogLevel.Trace);
+ 
+-	const ociCacheDir = await prepareOCICache(dstFolder);
++	const ociCacheDir = await prepareOCICache(dstFolder, ops);
+ 
+-	const { lockfile } = params.noLockfile ? { lockfile: undefined } : await readLockfile(config);
++	const { lockfile } = params.noLockfile ? { lockfile: undefined } : await readLockfile(config, params.cliHost);
+ 
+ 	const processFeature = async (_userFeature: DevContainerFeature) => {
+ 		return await processFeatureIdentifier(params, configPath, workspaceRoot, _userFeature, lockfile);
+@@ -512,7 +503,7 @@ export async function generateFeaturesConfig(params: ContainerFeatureInternalPar
+ 
+ 	// Fetch features, stage into the appropriate build folder, and read the feature's devcontainer-feature.json
+ 	output.write('--- Fetching User Features ----', LogLevel.Trace);
+-	await fetchFeatures(params, featuresConfig, dstFolder, ociCacheDir, lockfile);
++	await fetchFeatures(params, featuresConfig, dstFolder, ociCacheDir, lockfile, ops);
+ 
+ 	await logFeatureAdvisories(params, featuresConfig);
+ 	if (!params.noLockfile) {
+@@ -527,7 +518,7 @@ export async function loadVersionInfo(params: ContainerFeatureInternalParams, co
+ 		return { features: {} };
+ 	}
+ 
+-	const { lockfile } = await readLockfile(config);
++	const { lockfile } = await readLockfile(config, params.cliHost);
+ 
+ 	const resolved: Record<string, any> = {};
+ 
+@@ -589,14 +580,14 @@ async function findOCIFeatureMetadata(params: ContainerFeatureInternalParams, ma
+ 		return undefined;
+ 	}
+ 
+-	const tmp = path.join(os.tmpdir(), crypto.randomUUID());
++	const tmp = ops.path.join(await ops.tmpdir(), crypto.randomUUID());
+ 	const f = await fetchOCIFeature(params, featureSet, tmp, tmp, DEVCONTAINER_FEATURE_FILE_NAME);
+ 	return f.metadata as Feature | undefined;
+ }
+ 
+-async function prepareOCICache(dstFolder: string) {
+-	const ociCacheDir = path.join(dstFolder, 'ociCache');
+-	await mkdirpLocal(ociCacheDir);
++async function prepareOCICache(dstFolder: string, ops: FileOps) {
++	const ociCacheDir = ops.path.join(dstFolder, 'ociCache');
++	await ops.mkdirp(ociCacheDir);
+ 
+ 	return ociCacheDir;
+ }
+@@ -776,6 +767,7 @@ export function getBackwardCompatibleFeatureId(output: Log, id: string) {
+ // Strictly processes the user provided feature identifier to determine sourceInformation type.
+ // Returns a featureSet per feature.
+ export async function processFeatureIdentifier(params: CommonParams, configPath: string | undefined, _workspaceRoot: string, userFeature: DevContainerFeature, lockfile?: Lockfile, skipFeatureAutoMapping?: boolean): Promise<FeatureSet | undefined> {
++	const fops = fileOps(params.cliHost);
+ 	const { output } = params;
+ 
+ 	output.write(`* Processing feature: ${userFeature.userFeatureId}`);
+@@ -835,10 +827,10 @@ export async function processFeatureIdentifier(params: CommonParams, configPath:
+ 	if (type === 'file-path') {
+ 		output.write(`Local disk feature.`);
+ 
+-		const id = path.basename(userFeature.userFeatureId);
++		const id = fops.path.basename(userFeature.userFeatureId);
+ 
+ 		// Fail on Absolute paths.
+-		if (path.isAbsolute(userFeature.userFeatureId)) {
++		if (fops.path.isAbsolute(userFeature.userFeatureId)) {
+ 			output.write('An Absolute path to a local feature is not allowed.', LogLevel.Error);
+ 			return undefined;
+ 		}
+@@ -848,12 +840,12 @@ export async function processFeatureIdentifier(params: CommonParams, configPath:
+ 			output.write('A local feature requires a configuration path.', LogLevel.Error);
+ 			return undefined;
+ 		}
+-		const featureFolderPath = path.join(path.dirname(configPath), userFeature.userFeatureId);
++		const featureFolderPath = fops.path.join(fops.path.dirname(configPath), userFeature.userFeatureId);
+ 
+ 		// Ensure we aren't escaping .devcontainer folder
+-		const parent = path.join(_workspaceRoot, '.devcontainer');
++		const parent = fops.path.join(_workspaceRoot, '.devcontainer');
+ 		const child = featureFolderPath;
+-		const relative = path.relative(parent, child);
++		const relative = fops.path.relative(parent, child);
+ 		output.write(`${parent} -> ${child}:   Relative Distance = '${relative}'`, LogLevel.Trace);
+ 		if (relative.indexOf('..') !== -1) {
+ 			output.write(`Local file path parse error. Resolved path must be a child of the .devcontainer/ folder.  Parsed: ${featureFolderPath}`, LogLevel.Error);
+@@ -962,7 +954,7 @@ export async function processFeatureIdentifier(params: CommonParams, configPath:
+ 	// throw new Error(`Unsupported feature source type: ${type}`);
+ }
+ 
+-async function fetchFeatures(params: ContainerFeatureInternalParams, featuresConfig: FeaturesConfig, dstFolder: string, ociCacheDir: string, lockfile: Lockfile | undefined) {
++async function fetchFeatures(params: ContainerFeatureInternalParams, featuresConfig: FeaturesConfig, dstFolder: string, ociCacheDir: string, lockfile: Lockfile | undefined, ops: FileOps) {
+ 	const featureSets = featuresConfig.featureSets;
+ 	for (let idx = 0; idx < featureSets.length; idx++) { // Index represents the previously computed installation order.
+ 		const featureSet = featureSets[idx];
+@@ -976,7 +968,7 @@ async function fetchFeatures(params: ContainerFeatureInternalParams, featuresCon
+ 			const feature = featureSet.features[0];
+ 			const consecutiveId = `${feature.id}_${idx}`;
+ 			// Calculate some predictable caching paths.
+-			const featCachePath = path.join(dstFolder, consecutiveId);
++			const featCachePath = ops.path.join(dstFolder, consecutiveId);
+ 			const sourceInfoType = featureSet.sourceInformation?.type;
+ 
+ 			feature.cachePath = featCachePath;
+@@ -992,14 +984,14 @@ async function fetchFeatures(params: ContainerFeatureInternalParams, featuresCon
+ 
+ 			if (sourceInfoType === 'oci') {
+ 				output.write(`Fetching from OCI`, LogLevel.Trace);
+-				await mkdirpLocal(featCachePath);
++				await ops.mkdirp(featCachePath);
+ 				const res = await fetchOCIFeature(params, featureSet, ociCacheDir, featCachePath);
+ 				if (!res) {
+ 					const err = `Could not download OCI feature: ${featureSet.sourceInformation.featureRef.id}`;
+ 					throw new Error(err);
+ 				}
+ 
+-				if (!(await applyFeatureConfigToFeature(output, featureSet, feature, featCachePath, featureSet.sourceInformation.manifestDigest))) {
++				if (!(await applyFeatureConfigToFeature(output, featureSet, feature, featCachePath, featureSet.sourceInformation.manifestDigest, ops))) {
+ 					const err = `Failed to parse feature '${featureDebugId}'. Please check your devcontainer.json 'features' attribute.`;
+ 					throw new Error(err);
+ 				}
+@@ -1010,11 +1002,11 @@ async function fetchFeatures(params: ContainerFeatureInternalParams, featuresCon
+ 
+ 			if (sourceInfoType === 'file-path') {
+ 				output.write(`Detected local file path`, LogLevel.Trace);
+-				await mkdirpLocal(featCachePath);
++				await ops.mkdirp(featCachePath);
+ 				const executionPath = featureSet.sourceInformation.resolvedFilePath;
+-				await cpDirectoryLocal(executionPath, featCachePath);
++				await ops.cpDirectory(executionPath, featCachePath);
+ 
+-				if (!(await applyFeatureConfigToFeature(output, featureSet, feature, featCachePath, undefined))) {
++				if (!(await applyFeatureConfigToFeature(output, featureSet, feature, featCachePath, undefined, ops))) {
+ 					const err = `Failed to parse feature '${featureDebugId}'. Please check your devcontainer.json 'features' attribute.`;
+ 					throw new Error(err);
+ 				}
+@@ -1062,7 +1054,7 @@ async function fetchFeatures(params: ContainerFeatureInternalParams, featuresCon
+ 
+ 				if (res) {
+ 					output.write(`Succeeded fetching ${uri}`, LogLevel.Trace);
+-					if (!(await applyFeatureConfigToFeature(output, featureSet, feature, featCachePath, res.computedDigest))) {
++					if (!(await applyFeatureConfigToFeature(output, featureSet, feature, featCachePath, res.computedDigest, ops))) {
+ 						const err = `Failed to parse feature '${featureDebugId}'. Please check your devcontainer.json 'features' attribute.`;
+ 						throw new Error(err);
+ 					}
+@@ -1082,9 +1074,9 @@ async function fetchFeatures(params: ContainerFeatureInternalParams, featuresCon
+ 	}
+ }
+ 
+-export async function fetchContentsAtTarballUri(params: { output: Log; env: NodeJS.ProcessEnv }, tarballUri: string, expectedDigest: string | undefined, featCachePath: string, headers: { 'user-agent': string; 'Authorization'?: string; 'Accept'?: string } | undefined, dstFolder: string, metadataFile?: string): Promise<{ computedDigest: string; metadata: {} | undefined } | undefined> {
++export async function fetchContentsAtTarballUri(params: { output: Log; env: NodeJS.ProcessEnv; cliHost?: OpsHost }, tarballUri: string, expectedDigest: string | undefined, featCachePath: string, headers: { 'user-agent': string; 'Authorization'?: string; 'Accept'?: string } | undefined, dstFolder: string, metadataFile?: string): Promise<{ computedDigest: string; metadata: {} | undefined } | undefined> {
+ 	const { output } = params;
+-	const tempTarballPath = path.join(dstFolder, 'temp.tgz');
++	const ops = fileOps(params.cliHost);
+ 	try {
+ 		const options = {
+ 			type: 'GET',
+@@ -1106,54 +1098,36 @@ export async function fetchContentsAtTarballUri(params: { output: Log; env: Node
+ 			throw new Error(`Digest did not match for ${tarballUri}.`);
+ 		}
+ 
+-		// Filter what gets emitted from the tar.extract().
+-		const filter = (file: string, _: fs.Stats | tar.ReadEntry) => {
+-			// Don't include .dotfiles or the archive itself.
++		// Filter out the v1 archive and dotfiles.
++		const filter = (file: string) => {
+ 			if (file.startsWith('./.') || file === `./${V1_ASSET_NAME}` || file === './.') {
+ 				return false;
+ 			}
+ 			return true;
+ 		};
+ 
+-		output.write(`Preparing to unarchive received tgz from ${tempTarballPath} -> ${featCachePath}.`, LogLevel.Trace);
++		output.write(`Preparing to unarchive received tgz into ${featCachePath}.`, LogLevel.Trace);
+ 		// Create the directory to cache this feature-set in.
+-		await mkdirpLocal(featCachePath);
+-		await writeLocalFile(tempTarballPath, tarball);
+-		await tar.x(
+-			{
+-				file: tempTarballPath,
+-				cwd: featCachePath,
+-				filter
+-			}
+-		);
++		await ops.mkdirp(featCachePath);
++		await ops.extractTarball(tarball, featCachePath, filter);
+ 
+ 		// No 'metadataFile' to look for.
+ 		if (!metadataFile) {
+-		await cleanupIterationFetchAndMerge(tempTarballPath, output);
+ 			return { computedDigest, metadata: undefined };
+ 		}
+ 
+ 		// Attempt to extract 'metadataFile'
+-		await tar.x(
+-			{
+-				file: tempTarballPath,
+-				cwd: featCachePath,
+-				filter: (path, _) => {
+-					return path === `./${metadataFile}`;
+-				}
+-			});
+-		const pathToMetadataFile = path.join(featCachePath, metadataFile);
++		await ops.extractTarball(tarball, featCachePath, (entryPath) => entryPath === `./${metadataFile}`);
++		const pathToMetadataFile = ops.path.join(featCachePath, metadataFile);
+ 		let metadata = undefined;
+-		if (await isLocalFile(pathToMetadataFile)) {
++		if (await ops.isFile(pathToMetadataFile)) {
+ 			output.write(`Found metadata file '${metadataFile}' in tgz`, LogLevel.Trace);
+-			metadata = jsonc.parse((await readLocalFile(pathToMetadataFile)).toString());
++			metadata = jsonc.parse((await ops.readFile(pathToMetadataFile)).toString());
+ 		}
+ 
+-		await cleanupIterationFetchAndMerge(tempTarballPath, output);
+ 		return { computedDigest, metadata };
+ 	} catch (e) {
+ 		output.write(`Caught failure when fetching from URI '${tarballUri}': ${e}`, LogLevel.Trace);
+-		await cleanupIterationFetchAndMerge(tempTarballPath, output);
+ 		return undefined;
+ 	}
+ }
+@@ -1163,19 +1137,19 @@ export async function fetchContentsAtTarballUri(params: { output: Log; env: Node
+ // 		Implements the latest ('internalVersion' = '2') parsing logic, 
+ // 		Falls back to earlier implementation(s) if requirements not present.
+ // 		Returns a boolean indicating whether the feature was successfully parsed.
+-async function applyFeatureConfigToFeature(output: Log, featureSet: FeatureSet, feature: Feature, featCachePath: string, computedDigest: string | undefined): Promise<boolean> {
+-	const innerJsonPath = path.join(featCachePath, DEVCONTAINER_FEATURE_FILE_NAME);
++async function applyFeatureConfigToFeature(output: Log, featureSet: FeatureSet, feature: Feature, featCachePath: string, computedDigest: string | undefined, ops: FileOps): Promise<boolean> {
++	const innerJsonPath = ops.path.join(featCachePath, DEVCONTAINER_FEATURE_FILE_NAME);
+ 
+-	if (!(await isLocalFile(innerJsonPath))) {
++	if (!(await ops.isFile(innerJsonPath))) {
+ 		output.write(`Feature ${feature.id} is not a 'v2' feature. Attempting fallback to 'v1' implementation.`, LogLevel.Trace);
+ 		output.write(`For v2, expected devcontainer-feature.json at ${innerJsonPath}`, LogLevel.Trace);
+-		return await parseDevContainerFeature_v1Impl(output, featureSet, feature, featCachePath);
++		return await parseDevContainerFeature_v1Impl(output, featureSet, feature, featCachePath, ops);
+ 	}
+ 
+ 	featureSet.internalVersion = '2';
+ 	featureSet.computedDigest = computedDigest;
+ 	feature.cachePath = featCachePath;
+-	const jsonString: Buffer = await readLocalFile(innerJsonPath);
++	const jsonString: Buffer = await ops.readFile(innerJsonPath);
+ 	const featureJson = jsonc.parse(jsonString.toString());
+ 
+ 
+@@ -1189,17 +1163,17 @@ async function applyFeatureConfigToFeature(output: Log, featureSet: FeatureSet,
+ 	return true;
+ }
+ 
+-async function parseDevContainerFeature_v1Impl(output: Log, featureSet: FeatureSet, feature: Feature, featCachePath: string): Promise<boolean> {
++async function parseDevContainerFeature_v1Impl(output: Log, featureSet: FeatureSet, feature: Feature, featCachePath: string, ops: FileOps): Promise<boolean> {
+ 
+-	const pathToV1DevContainerFeatureJson = path.join(featCachePath, V1_DEVCONTAINER_FEATURES_FILE_NAME);
++	const pathToV1DevContainerFeatureJson = ops.path.join(featCachePath, V1_DEVCONTAINER_FEATURES_FILE_NAME);
+ 
+-	if (!(await isLocalFile(pathToV1DevContainerFeatureJson))) {
++	if (!(await ops.isFile(pathToV1DevContainerFeatureJson))) {
+ 		output.write(`Failed to find ${V1_DEVCONTAINER_FEATURES_FILE_NAME} metadata file (v1)`, LogLevel.Error);
+ 		return false;
+ 	}
+ 	featureSet.internalVersion = '1';
+ 	feature.cachePath = featCachePath;
+-	const jsonString: Buffer = await readLocalFile(pathToV1DevContainerFeatureJson);
++	const jsonString: Buffer = await ops.readFile(pathToV1DevContainerFeatureJson);
+ 	const featureJson: FeatureSet = jsonc.parse(jsonString.toString());
+ 
+ 	const seekedFeature = featureJson?.features.find(f => f.id === feature.id);
+diff --git a/vendor/devcontainers-cli/src/spec-configuration/containerFeaturesOrder.ts b/vendor/devcontainers-cli/src/spec-configuration/containerFeaturesOrder.ts
+index 18f449a..ffef966 100644
+--- a/vendor/devcontainers-cli/src/spec-configuration/containerFeaturesOrder.ts
++++ b/vendor/devcontainers-cli/src/spec-configuration/containerFeaturesOrder.ts
+@@ -3,16 +3,14 @@
+  *  Licensed under the MIT License. See License.txt in the project root for license information.
+  *--------------------------------------------------------------------------------------------*/
+ 
+-import * as path from 'path';
+ import * as jsonc from 'jsonc-parser';
+-import * as os from 'os';
+ import * as crypto from 'crypto';
+ 
+ import { DEVCONTAINER_FEATURE_FILE_NAME, DirectTarballSourceInformation, Feature, FeatureSet, FilePathSourceInformation, OCISourceInformation, fetchContentsAtTarballUri } from '../spec-configuration/containerFeaturesConfiguration';
+ import { LogLevel } from '../spec-utils/log';
+ import { DevContainerFeature } from './configuration';
+ import { CommonParams, OCIRef } from './containerCollectionsOCI';
+-import { isLocalFile, readLocalFile } from '../spec-utils/pfs';
++import { fileOps } from '../spec-utils/fileOps';
+ import { fetchOCIFeature } from './containerFeaturesOCI';
+ import { Lockfile } from './lockfile';
+ 
+@@ -42,6 +40,12 @@ interface FNode {
+ 	roundPriority: number;
+ }
+ 
++/** Scratch directory for a metadata fetch, on the CLI host when there is one. */
++async function featureTmpDir(params: CommonParams): Promise<string> {
++	const ops = fileOps(params.cliHost);
++	return ops.path.join(await ops.tmpdir(), crypto.randomUUID());
++}
++
+ interface DependencyGraph {
+ 	worklist: FNode[];
+ }
+@@ -381,11 +385,12 @@ async function _buildDependencyGraph(
+ 
+ 			case 'file-path':
+ 				const filePath = (current.featureSet.sourceInformation as FilePathSourceInformation).resolvedFilePath;
+-				const metadataFilePath = path.join(filePath, DEVCONTAINER_FEATURE_FILE_NAME);
+-				if (!isLocalFile(filePath)) {
++				const filePathOps = fileOps(params.cliHost);
++				const metadataFilePath = filePathOps.path.join(filePath, DEVCONTAINER_FEATURE_FILE_NAME);
++				if (!(await filePathOps.isFile(filePath))) {
+ 					throw new Error(`Metadata file '${metadataFilePath}' cannot be read for Feature '${current.userFeatureId}'.`);
+ 				}
+-				const serialized = (await readLocalFile(metadataFilePath)).toString();
++				const serialized = (await filePathOps.readFile(metadataFilePath)).toString();
+ 				if (serialized) {
+ 					metadata = jsonc.parse(serialized) as Feature;
+ 				}
+@@ -497,7 +502,7 @@ async function getOCIFeatureMetadata(params: CommonParams, node: FNode): Promise
+ 		// If the metadata is not present on the manifest, we have to fetch the entire blob
+ 		// to extract the 'installsAfter' property.
+ 		// TODO: Cache this smarter to reuse later!
+-		const tmp = path.join(os.tmpdir(), crypto.randomUUID());
++		const tmp = await featureTmpDir(params);
+ 		const f = await fetchOCIFeature(params, node.featureSet, tmp, tmp, DEVCONTAINER_FEATURE_FILE_NAME);
+ 
+ 		if (f && f.metadata) {
+@@ -519,7 +524,7 @@ async function getTgzFeatureMetadata(params: CommonParams, node: FNode, expected
+ 		return;
+ 	}
+ 
+-	const tmp = path.join(os.tmpdir(), crypto.randomUUID());
++	const tmp = await featureTmpDir(params);
+ 	const result = await fetchContentsAtTarballUri(params, srcInfo.tarballUri, expectedDigest, tmp, undefined, tmp, DEVCONTAINER_FEATURE_FILE_NAME);
+ 	if (!result || !result.metadata) {
+ 		output.write(`No metadata for Feature '${node.userFeatureId}' from '${srcInfo.tarballUri}'`, LogLevel.Trace);
+diff --git a/vendor/devcontainers-cli/src/spec-configuration/controlManifest.ts b/vendor/devcontainers-cli/src/spec-configuration/controlManifest.ts
+index a75688e..53a407d 100644
+--- a/vendor/devcontainers-cli/src/spec-configuration/controlManifest.ts
++++ b/vendor/devcontainers-cli/src/spec-configuration/controlManifest.ts
+@@ -2,13 +2,12 @@
+  *  Copyright (c) Microsoft Corporation. All rights reserved.
+  *--------------------------------------------------------------------------------------------*/
+ 
+-import { promises as fs } from 'fs';
+-import * as path from 'path';
+ import * as jsonc from 'jsonc-parser';
+ 
+ import { request } from '../spec-utils/httpRequest';
+ import * as crypto from 'crypto';
+ import { Log, LogLevel } from '../spec-utils/log';
++import { FileOps, hostIo } from '../spec-utils/fileOps';
+ 
+ export interface DisallowedFeature {
+ 	featureIdPrefix: string;
+@@ -39,14 +38,15 @@ const emptyControlManifest: DevContainerControlManifest = {
+ const cacheTimeoutMillis = 5 * 60 * 1000; // 5 minutes
+ 
+ export async function getControlManifest(cacheFolder: string, output: Log): Promise<DevContainerControlManifest> {
+-	const controlManifestPath = path.join(cacheFolder, controlManifestFilename);
+-	const cacheStat = await fs.stat(controlManifestPath)
++	const io = hostIo();
++	const controlManifestPath = io.path.join(cacheFolder, controlManifestFilename);
++	const cacheStat = await io.stat(controlManifestPath)
+ 		.catch(err => {
+ 			if (err?.code !== 'ENOENT') {
+ 				throw err;
+ 			}
+ 		});
+-	const cacheBuffer = cacheStat?.isFile() ? await fs.readFile(controlManifestPath)
++	const cacheBuffer = cacheStat?.isFile ? await io.readFile(controlManifestPath)
+ 		.catch(err => {
+ 			if (err?.code !== 'ENOENT') {
+ 				throw err;
+@@ -56,10 +56,10 @@ export async function getControlManifest(cacheFolder: string, output: Log): Prom
+ 	if (cacheStat && cachedManifest && cacheStat.mtimeMs + cacheTimeoutMillis > Date.now()) {
+ 		return cachedManifest;
+ 	}
+-	return updateControlManifest(controlManifestPath, cachedManifest, output);
++	return updateControlManifest(io, controlManifestPath, cachedManifest, output);
+ }
+ 
+-async function updateControlManifest(controlManifestPath: string, oldManifest: DevContainerControlManifest | undefined, output: Log): Promise<DevContainerControlManifest> {
++async function updateControlManifest(io: FileOps, controlManifestPath: string, oldManifest: DevContainerControlManifest | undefined, output: Log): Promise<DevContainerControlManifest> {
+ 	let manifestBuffer: Buffer;
+ 	try {
+ 		manifestBuffer = await fetchControlManifest(output);
+@@ -67,17 +67,18 @@ async function updateControlManifest(controlManifestPath: string, oldManifest: D
+ 		output.write(`Failed to fetch control manifest: ${error.message}`, LogLevel.Error);
+ 		if (oldManifest) {
+ 			// Keep old manifest to not lose existing information and update timestamp to avoid flooding the server.
+-			const now = new Date();
+-			await fs.utimes(controlManifestPath, now, now);
++			if (io.utimes) {
++				await io.utimes(controlManifestPath, new Date());
++			}
+ 			return oldManifest;
+ 		}
+ 		manifestBuffer = Buffer.from(JSON.stringify(emptyControlManifest, undefined, 2));
+ 	}
+ 
+ 	const controlManifestTmpPath = `${controlManifestPath}-${crypto.randomUUID()}`;
+-	await fs.mkdir(path.dirname(controlManifestPath), { recursive: true });
+-	await fs.writeFile(controlManifestTmpPath, manifestBuffer);
+-	await fs.rename(controlManifestTmpPath, controlManifestPath);
++	await io.mkdirp(io.path.dirname(controlManifestPath));
++	await io.writeFile(controlManifestTmpPath, manifestBuffer);
++	await io.rename(controlManifestTmpPath, controlManifestPath);
+ 	return sanitizeControlManifest(jsonc.parse(manifestBuffer.toString()));
+ }
+ 
+diff --git a/vendor/devcontainers-cli/src/spec-configuration/httpOCIRegistry.ts b/vendor/devcontainers-cli/src/spec-configuration/httpOCIRegistry.ts
+index 06f8f38..833204e 100644
+--- a/vendor/devcontainers-cli/src/spec-configuration/httpOCIRegistry.ts
++++ b/vendor/devcontainers-cli/src/spec-configuration/httpOCIRegistry.ts
+@@ -1,11 +1,10 @@
+-import * as os from 'os';
+-import * as path from 'path';
+ import * as jsonc from 'jsonc-parser';
+ 
+ import { runCommandNoPty, plainExec } from '../spec-common/commonUtils';
+ import { requestResolveHeaders, requestResolveHeadersNoRedirects } from '../spec-utils/httpRequest';
+ import { LogLevel } from '../spec-utils/log';
+-import { isLocalFile, readLocalFile } from '../spec-utils/pfs';
++import { hostHomedir, hostIo } from '../spec-utils/fileOps';
++import { injectedHost } from '../spec-common/cliHost';
+ import { CommonParams, OCICollectionRef, OCIRef } from './containerCollectionsOCI';
+ import { OCIAuthLookupBlockedReason } from '../spec-common/ociAuth';
+ 
+@@ -384,13 +383,15 @@ async function getCredential(params: CommonParams, ociRef: OCIRef | OCICollectio
+ }
+ 
+ async function existsInPath(filename: string): Promise<boolean> {
+-	if (!process.env.PATH) {
++	const host = injectedHost();
++	const envPath = (host?.env ?? process.env).PATH;
++	if (!envPath) {
+ 		return false;
+ 	}
+-	const paths = process.env.PATH.split(':');
+-	for (const path of paths) {
+-		const fullPath = `${path}/${filename}`;
+-		if (await isLocalFile(fullPath)) {
++	const io = hostIo();
++	for (const dir of envPath.split(io.path.delimiter)) {
++		const fullPath = io.path.join(dir, filename);
++		if (await io.isFile(fullPath)) {
+ 			return true;
+ 		}
+ 	}
+@@ -407,10 +408,11 @@ async function getCredentialFromDockerConfigOrCredentialHelper(params: CommonPar
+ 		if (customDockerConfigPath) {
+ 			output.write(`[httpOci] Environment DOCKER_CONFIG is set to '${customDockerConfigPath}'`, LogLevel.Trace);
+ 		}
+-		const dockerConfigRootDir = customDockerConfigPath || path.join(os.homedir(), '.docker');
+-		const dockerConfigFilePath = path.join(dockerConfigRootDir, 'config.json');
+-		if (await isLocalFile(dockerConfigFilePath)) {
+-			const dockerConfig: DockerConfigFile = jsonc.parse((await readLocalFile(dockerConfigFilePath)).toString());
++		const io = hostIo();
++		const dockerConfigRootDir = customDockerConfigPath || io.path.join(await hostHomedir(), '.docker');
++		const dockerConfigFilePath = io.path.join(dockerConfigRootDir, 'config.json');
++		if (await io.isFile(dockerConfigFilePath)) {
++			const dockerConfig: DockerConfigFile = jsonc.parse((await io.readFile(dockerConfigFilePath)).toString());
+ 
+ 			configContainsAuth = Object.keys(dockerConfig.credHelpers || {}).length > 0 || !!dockerConfig.credsStore || Object.keys(dockerConfig.auths || {}).length > 0;
+ 			// https://docs.docker.com/engine/reference/commandline/login/#credential-helpers
+@@ -488,7 +490,7 @@ async function getCredentialFromHelper(params: CommonParams, registry: string, c
+ 	let helperOutput: Buffer;
+ 	try {
+ 		const { stdout } = await runCommandNoPty({
+-			exec: plainExec(undefined),
++			exec: injectedHost()?.exec ?? plainExec(undefined),
+ 			cmd: 'docker-credential-' + credHelperName,
+ 			args: ['get'],
+ 			stdin: Buffer.from(registry, 'utf-8'),
+diff --git a/vendor/devcontainers-cli/src/spec-configuration/lockfile.ts b/vendor/devcontainers-cli/src/spec-configuration/lockfile.ts
+index e41ae20..cebec95 100644
+--- a/vendor/devcontainers-cli/src/spec-configuration/lockfile.ts
++++ b/vendor/devcontainers-cli/src/spec-configuration/lockfile.ts
+@@ -5,7 +5,8 @@
+ 
+ import * as path from 'path';
+ import { DevContainerConfig } from './configuration';
+-import { readLocalFile, writeLocalFile } from '../spec-utils/pfs';
++import { uriToFsPath } from './configurationCommonUtils';
++import { OpsHost, fileOps } from '../spec-utils/fileOps';
+ import { ContainerFeatureInternalParams, DirectTarballSourceInformation, FeatureSet, FeaturesConfig, OCISourceInformation } from './containerFeaturesConfiguration';
+ 
+ 
+@@ -50,8 +51,9 @@ export async function writeLockfile(params: ContainerFeatureInternalParams, conf
+ 		return;
+ 	}
+ 
+-	const lockfilePath = getLockfilePath(config);
+-	const oldLockfileContent = await readLocalFile(lockfilePath)
++	const ops = fileOps(params.cliHost);
++	const lockfilePath = getLockfilePath(config, params.cliHost?.platform ?? process.platform);
++	const oldLockfileContent = await ops.readFile(lockfilePath)
+ 		.catch(err => {
+ 			if (err?.code !== 'ENOENT') {
+ 				throw err;
+@@ -79,14 +81,15 @@ export async function writeLockfile(params: ContainerFeatureInternalParams, conf
+ 		if (params.frozenLockfile) {
+ 			throw new Error('Lockfile does not match.');
+ 		}
+-		await writeLocalFile(lockfilePath, newLockfileContent);
++		await ops.writeFile(lockfilePath, newLockfileContent);
+ 	}
+ 	return;
+ }
+ 
+-export async function readLockfile(config: DevContainerConfig): Promise<{ lockfile?: Lockfile; initLockfile?: boolean }> {
++export async function readLockfile(config: DevContainerConfig, host?: OpsHost): Promise<{ lockfile?: Lockfile; initLockfile?: boolean }> {
++	const ops = fileOps(host);
+ 	try {
+-		const content = await readLocalFile(getLockfilePath(config));
++		const content = await ops.readFile(getLockfilePath(config, host?.platform ?? process.platform));
+ 		// If empty file, use as marker to initialize lockfile when build completes.
+ 		if (content.toString().trim() === '') {
+ 			return { initLockfile: true };
+@@ -100,7 +103,11 @@ export async function readLockfile(config: DevContainerConfig): Promise<{ lockfi
+ 	}
+ }
+ 
+-export function getLockfilePath(configOrPath: DevContainerConfig | string) {
+-	const configPath = typeof configOrPath === 'string' ? configOrPath : configOrPath.configFilePath!.fsPath;
+-	return path.join(path.dirname(configPath), path.basename(configPath).startsWith('.') ? '.devcontainer-lock.json' : 'devcontainer-lock.json');  
++export function getLockfilePath(configOrPath: DevContainerConfig | string, platform: NodeJS.Platform = process.platform) {
++	// `fsPath` is formatted for the machine running this code (the apex), so a
++	// remote target would get `\home\...` and a relative lockfilePath. Convert
++	// with the target platform, the same way the CLI resolves config paths.
++	const configPath = typeof configOrPath === 'string' ? configOrPath : uriToFsPath(configOrPath.configFilePath!, platform);
++	const pathModule = platform === 'win32' ? path.win32 : path.posix;
++	return pathModule.join(pathModule.dirname(configPath), pathModule.basename(configPath).startsWith('.') ? '.devcontainer-lock.json' : 'devcontainer-lock.json');
+ }
+diff --git a/vendor/devcontainers-cli/src/spec-node/dockerCompose.ts b/vendor/devcontainers-cli/src/spec-node/dockerCompose.ts
+index 410f763..7569be7 100644
+--- a/vendor/devcontainers-cli/src/spec-node/dockerCompose.ts
++++ b/vendor/devcontainers-cli/src/spec-node/dockerCompose.ts
+@@ -16,7 +16,6 @@ import { DevContainerFromDockerComposeConfig, getDockerComposeFilePaths } from '
+ import { Log, LogLevel, makeLog, terminalEscapeSequences } from '../spec-utils/log';
+ import { getExtendImageBuildInfo, updateRemoteUserUID } from './containerFeatures';
+ import { Mount, parseMount } from '../spec-configuration/containerFeaturesConfiguration';
+-import path from 'path';
+ import { getDevcontainerMetadata, getImageBuildInfoFromDockerfile, getImageBuildInfoFromImage, getImageMetadataFromContainer, ImageBuildInfo, lifecycleCommandOriginMapFromMetadata, mergeConfiguration, MergedDevContainerConfig } from './imageMetadata';
+ import { ensureDockerfileHasFinalStageName } from './dockerfileUtils';
+ import { randomUUID } from 'crypto';
+@@ -166,7 +165,7 @@ export async function buildAndExtendDockerCompose(configWithRaw: SubstitutedConf
+ 	const serviceInfo = getBuildInfoForService(composeService, cliHost.path, localComposeFiles);
+ 	if (serviceInfo.build) {
+ 		const { context, dockerfilePath, target } = serviceInfo.build;
+-		const resolvedDockerfilePath = cliHost.path.isAbsolute(dockerfilePath) ? dockerfilePath : path.resolve(context, dockerfilePath);
++		const resolvedDockerfilePath = cliHost.path.isAbsolute(dockerfilePath) ? dockerfilePath : cliHost.path.resolve(context, dockerfilePath);
+ 		const originalDockerfile = (await cliHost.readFile(resolvedDockerfilePath)).toString();
+ 		dockerfile = originalDockerfile;
+ 		if (target) {
+diff --git a/vendor/devcontainers-cli/src/spec-node/featureUtils.ts b/vendor/devcontainers-cli/src/spec-node/featureUtils.ts
+index ee297a0..0b754aa 100644
+--- a/vendor/devcontainers-cli/src/spec-node/featureUtils.ts
++++ b/vendor/devcontainers-cli/src/spec-node/featureUtils.ts
+@@ -18,6 +18,7 @@ export async function readFeaturesConfig(params: DockerCLIParameters, pkg: Packa
+ 		skipFeatureAutoMapping,
+ 		platform,
+ 		noLockfile: true,
++		cliHost,
+ 		allowedCrossOriginAuthHosts: params.allowedCrossOriginAuthHosts,
+ 		ociAuthHardening: params.ociAuthHardening,
+ 		ociAuthDiagnostics: params.ociAuthDiagnostics,
+diff --git a/vendor/devcontainers-cli/src/spec-node/featuresCLI/resolveDependencies.ts b/vendor/devcontainers-cli/src/spec-node/featuresCLI/resolveDependencies.ts
+index 06810b3..181caef 100644
+--- a/vendor/devcontainers-cli/src/spec-node/featuresCLI/resolveDependencies.ts
++++ b/vendor/devcontainers-cli/src/spec-node/featuresCLI/resolveDependencies.ts
+@@ -100,7 +100,7 @@ async function featuresResolveDependencies({
+ 		process.exit(1);
+ 	}
+ 
+-	const { lockfile } = await readLockfile(config);
++	const { lockfile } = await readLockfile(config, params.cliHost);
+ 	const processFeature = async (_userFeature: DevContainerFeature) => {
+ 		return await processFeatureIdentifier(params, configPath, workspaceFolder, _userFeature, lockfile);
+ 	};
+diff --git a/vendor/devcontainers-cli/src/spec-node/singleContainer.ts b/vendor/devcontainers-cli/src/spec-node/singleContainer.ts
+index 362559c..6e44bb2 100644
+--- a/vendor/devcontainers-cli/src/spec-node/singleContainer.ts
++++ b/vendor/devcontainers-cli/src/spec-node/singleContainer.ts
+@@ -452,7 +452,7 @@ async function getPodmanArgs(params: DockerResolverParameters, config: DevContai
+ 
+ // Convert a --mount string (e.g., "type=bind,source=/a,target=/b,consistency=cached") to -v syntax for wslc.
+ function convertMountToVolume(mountStr: string): string[] {
+-	const parts = new Map(mountStr.split(',').map(p => {
++	const parts = new Map(mountStr.split(/[,;]/).map(p => {
+ 		const eq = p.indexOf('=');
+ 		return eq === -1 ? [p, ''] : [p.substring(0, eq), p.substring(eq + 1)];
+ 	}));
+diff --git a/vendor/devcontainers-cli/src/spec-utils/fileOps.ts b/vendor/devcontainers-cli/src/spec-utils/fileOps.ts
+new file mode 100644
+index 0000000..b85c2bc
+--- /dev/null
++++ b/vendor/devcontainers-cli/src/spec-utils/fileOps.ts
+@@ -0,0 +1,283 @@
++/*---------------------------------------------------------------------------------------------
++ *  Copyright (c) Microsoft Corporation. All rights reserved.
++ *  Licensed under the MIT License. See License.txt in the project root for license information.
++ *--------------------------------------------------------------------------------------------*/
++
++/*
++ * Feature and lockfile file operations that follow the CLI host.
++ *
++ * Upstream these go through `spec-utils/pfs` (plain `node:fs`), which is the
++ * apex when the CLI runs against a remote host. Paths like the feature staging
++ * folder come from the CLI host's tmpdir, so they belong on that host. This
++ * module routes the same operations through the host when one is available.
++ */
++
++import * as fs from 'fs';
++import * as os from 'os';
++import * as path from 'path';
++import * as tar from 'tar';
++import { randomUUID } from 'crypto';
++import {
++	FileHost,
++	cpDirectoryLocal,
++	isLocalFile,
++	mkdirpLocal,
++	readLocalFile,
++	writeLocalFile,
++} from './pfs';
++import { injectedHost } from '../spec-common/cliHost';
++
++export type TarEntryKind = 'file' | 'directory' | 'other';
++
++/** The CLI host's file surface, plus the extras CLIHost adds. */
++export type OpsHost = FileHost & {
++	tmpdir?: () => Promise<string>;
++	homedir?: () => Promise<string>;
++	stat?: (p: string) => Promise<{ isFile: boolean; mtimeMs: number }>;
++	rename?: (from: string, to: string) => Promise<void>;
++};
++
++export interface FileStatInfo {
++	isFile: boolean;
++	mtimeMs: number;
++}
++
++export interface FileOps {
++	/** Path module for target-side paths. */
++	path: typeof path.posix;
++	tmpdir(): Promise<string>;
++	mkdirp(dir: string): Promise<void>;
++	readFile(p: string): Promise<Buffer>;
++	writeFile(p: string, content: Buffer): Promise<void>;
++	isFile(p: string): Promise<boolean>;
++	stat(p: string): Promise<FileStatInfo>;
++	rename(from: string, to: string): Promise<void>;
++	/** Optional: hosts without it skip cache-timestamp refreshes. */
++	utimes?(p: string, at: Date): Promise<void>;
++	cpDirectory(srcDir: string, destDir: string): Promise<void>;
++	extractTarball(
++		buffer: Buffer,
++		destDir: string,
++		filter?: (entryPath: string, kind: TarEntryKind) => boolean,
++	): Promise<string[]>;
++}
++
++function localEntryKind(stat: any): TarEntryKind {
++	if (stat && typeof stat === 'object') {
++		if ('type' in stat) {
++			if (stat.type === 'File') return 'file';
++			if (stat.type === 'Directory') return 'directory';
++			return 'other';
++		}
++		if (typeof stat.isFile === 'function' && stat.isFile()) return 'file';
++		if (typeof stat.isDirectory === 'function' && stat.isDirectory()) return 'directory';
++	}
++	return 'other';
++}
++
++const localOps: FileOps = {
++	path: path as unknown as typeof path.posix,
++	async tmpdir() {
++		return os.tmpdir();
++	},
++	mkdirp: mkdirpLocal,
++	readFile: readLocalFile,
++	writeFile: writeLocalFile,
++	isFile: isLocalFile,
++	async stat(p) {
++		const st = await fs.promises.stat(p);
++		return { isFile: st.isFile(), mtimeMs: st.mtimeMs };
++	},
++	rename: (from, to) => fs.promises.rename(from, to),
++	async utimes(p, at) {
++		await fs.promises.utimes(p, at, at);
++	},
++	async cpDirectory(srcDir, destDir) {
++		await cpDirectoryLocal(srcDir, destDir);
++	},
++	async extractTarball(buffer, destDir, filter) {
++		const tmpFile = path.join(os.tmpdir(), `devcontainer-artifact-${randomUUID()}.tgz`);
++		await fs.promises.writeFile(tmpFile, buffer);
++		const files: string[] = [];
++		try {
++			await tar.x({
++				file: tmpFile,
++				cwd: destDir,
++				filter: (entryPath, stat) => {
++					const kind = localEntryKind(stat);
++					if (filter && !filter(entryPath, kind)) {
++						return false;
++					}
++					if (kind === 'file') {
++						files.push(entryPath);
++					}
++					return true;
++				},
++			});
++		} finally {
++			await fs.promises.unlink(tmpFile).catch(() => undefined);
++		}
++		return files;
++	},
++};
++
++/** Normalize a tar entry path to a relative path, or undefined if unsafe. */
++function safeRelative(entryPath: string): string | undefined {
++	const normalized = path.posix
++		.normalize(entryPath.replace(/\\/g, '/'))
++		.replace(/^\.\//, '')
++		.replace(/^\/+/, '');
++	if (!normalized || normalized === '.' || normalized.startsWith('../')) {
++		return undefined;
++	}
++	return normalized;
++}
++
++interface TarEntry {
++	path: string;
++	kind: TarEntryKind;
++	content: Buffer;
++}
++
++/** Read every entry of an in-memory tarball, without touching the filesystem. */
++function readTarEntries(buffer: Buffer): Promise<TarEntry[]> {
++	return new Promise((resolve, reject) => {
++		const entries: TarEntry[] = [];
++		const pending: Promise<void>[] = [];
++		// tar v7 (vendored) exports the parser as `Parser`.
++		const ParserClass = (tar as any).Parser;
++		const parser = new ParserClass();
++		parser.on('entry', (entry: any) => {
++			const chunks: Buffer[] = [];
++			const kind: TarEntryKind =
++				entry.type === 'File' ? 'file' : entry.type === 'Directory' ? 'directory' : 'other';
++			pending.push(
++				new Promise<void>((entryDone) => {
++					entry.on('end', () => {
++						entries.push({ path: entry.path, kind, content: Buffer.concat(chunks) });
++						entryDone();
++					});
++				}),
++			);
++			entry.on('data', (chunk: Buffer) => chunks.push(chunk));
++			entry.resume();
++		});
++		parser.on('error', reject);
++		parser.on('end', () => {
++			void Promise.all(pending).then(() => resolve(entries), reject);
++		});
++		parser.end(buffer);
++	});
++}
++
++function remoteOps(host: OpsHost): FileOps {
++	const hostPath = host.path as unknown as typeof path.posix;
++	return {
++		path: hostPath,
++		async tmpdir() {
++			return host.tmpdir ? await host.tmpdir() : '/tmp';
++		},
++		mkdirp: (dir) => host.mkdirp(dir),
++		readFile: (p) => host.readFile(p),
++		writeFile: async (p, content) => {
++			await host.mkdirp(hostPath.dirname(p));
++			await host.writeFile(p, content);
++		},
++		isFile: (p) => host.isFile(p),
++		async stat(p) {
++			if (host.stat) return host.stat(p);
++			return { isFile: await host.isFile(p), mtimeMs: 0 };
++		},
++		async rename(from, to) {
++			if (!host.rename) {
++				throw new Error('The CLI host cannot rename files');
++			}
++			await host.rename(from, to);
++		},
++		async cpDirectory(srcDir, destDir) {
++			await host.mkdirp(destDir);
++			const entries = await readDirWithTypes(host, srcDir);
++			for (const entry of entries) {
++				const src = hostPath.join(srcDir, entry.name);
++				const dest = hostPath.join(destDir, entry.name);
++				if (entry.kind === 'directory') {
++					await remoteOps(host).cpDirectory(src, dest);
++				} else if (entry.kind === 'file') {
++					await remoteOps(host).writeFile(dest, await host.readFile(src));
++				}
++			}
++		},
++		async extractTarball(buffer, destDir, filter) {
++			const files: string[] = [];
++			const created = new Set<string>();
++			for (const entry of await readTarEntries(buffer)) {
++				if (filter && !filter(entry.path, entry.kind)) {
++					continue;
++				}
++				const rel = safeRelative(entry.path);
++				if (!rel) {
++					continue;
++				}
++				const dest = hostPath.join(destDir, rel);
++				if (entry.kind === 'directory') {
++					await host.mkdirp(dest);
++				} else if (entry.kind === 'file') {
++					const dir = hostPath.dirname(dest);
++					if (!created.has(dir)) {
++						await host.mkdirp(dir);
++						created.add(dir);
++					}
++					await host.writeFile(dest, entry.content);
++					files.push(entry.path);
++				}
++			}
++			return files;
++		},
++	};
++}
++
++async function readDirWithTypes(
++	host: OpsHost,
++	dir: string,
++): Promise<{ name: string; kind: TarEntryKind }[]> {
++	const names = await host.readDir(dir);
++	const out: { name: string; kind: TarEntryKind }[] = [];
++	for (const name of names) {
++		// readDir gives names only; stat through mkdirp-free probes.
++		const full = (host.path as unknown as typeof path.posix).join(dir, name);
++		out.push({ name, kind: (await host.isFile(full)) ? 'file' : 'directory' });
++	}
++	return out;
++}
++
++/** Operations for the CLI host, or the local filesystem when none is set. */
++export function fileOps(host?: OpsHost): FileOps {
++	return host ? remoteOps(host) : localOps;
++}
++
++/**
++ * File operations for the host bound to the current call chain.
++ * This is the single shim every vendored call site should use: inside
++ * `runWithCLIHost` it is the remote host, otherwise local.
++ */
++export function hostIo(): FileOps {
++	return fileOps(injectedHost());
++}
++
++/** Path module for the current call chain's host. */
++export function hostPath(): typeof path.posix {
++	const host = injectedHost();
++	return (host?.path ?? path) as typeof path.posix;
++}
++
++/** tmpdir of the current call chain's host. */
++export async function hostTmpdir(): Promise<string> {
++	const host = injectedHost();
++	return host ? await host.tmpdir() : os.tmpdir();
++}
++
++/** Home directory of the current call chain's host. */
++export async function hostHomedir(): Promise<string> {
++	const host = injectedHost();
++	return host ? await host.homedir() : os.homedir();
++}
+\ No newline at end of file

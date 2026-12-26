@@ -22,6 +22,7 @@ import { buildRemoteAuthority, decodeAuthority } from "../utils/uriUtils";
 import {
   SCHEME_ATTACHED_CONTAINER,
 } from "../remote/authorityResolver";
+import { getTier, ExecutionTier } from "../host/state";
 import {
   FolderDescriptor,
   type FolderHistoryManager,
@@ -193,7 +194,7 @@ export class ContainerExplorerProvider implements IContainerExplorerProvider {
       showCollapseAll: true,
     });
 
-    context.subscriptions.push(treeView);
+    context.subscriptions.push(treeView, provider);
 
     context.subscriptions.push(
       // View title + refresh
@@ -271,6 +272,14 @@ export class ContainerExplorerProvider implements IContainerExplorerProvider {
   }
 
   dispose(): void {
+    for (const stream of activeLogStreams.values()) {
+      try {
+        stream.dispose();
+      } catch {
+        /* best effort */
+      }
+    }
+    activeLogStreams.clear();
     this._onDidChangeTreeData.dispose();
   }
 }
@@ -318,6 +327,26 @@ async function connectToTarget(
   provider: ContainerExplorerProvider,
 ): Promise<void> {
   if (target.type === "running-container" && target.containerId) {
+    const tier = getTier();
+    const isRemoteSsh =
+      (tier.tier === ExecutionTier.RemoteSSH ||
+        tier.tier === ExecutionTier.RemoteSSHDevContainer) &&
+      tier.owner === "ui";
+
+    if (isRemoteSsh) {
+      // A bare `attached-container+<id>` would resolve in this window and leave
+      // its port forward here, so the container window dies with the SSH
+      // window. The attach workflow starts the relay on the SSH host and
+      // chains the authority instead.
+      await vscode.commands.executeCommand(
+        "artizo.attachToRunningContainer",
+        target.containerId,
+        newWindow,
+      );
+      provider.refresh();
+      return;
+    }
+
     const authority = buildRemoteAuthority(
       SCHEME_ATTACHED_CONTAINER,
       target.containerId,
@@ -325,10 +354,11 @@ async function connectToTarget(
     const uri = vscode.Uri.parse(`vscode-remote://${authority}/`);
     // Capture so an attached container also shows up in Recent Folders
     // for one-click reopen next time. Same skip rule as buildAuthorityAndOpen:
-    // at State 4 (RemoteSSH + owner workspace) the authority is the opaque
-    // relay payload and isn't a stable reopenable key. Here we're always on
-    // the apex (the explorer only renders where artizo.hostContext is set),
-    // so State 4 doesn't apply - but the try/catch keeps it fire-and-forget.
+    // for a devcontainer over SSH (RemoteSSH + owner workspace) the authority
+    // is the opaque relay payload and isn't a stable reopenable key. Here
+    // we're always on the apex (the explorer only renders where
+    // artizo.hostContext is set), so that case doesn't apply, but the
+    // try/catch keeps it fire-and-forget.
     try {
       const d = FolderDescriptor.fromUri(uri);
       if (d) await history.addFolders([d]);
@@ -387,15 +417,17 @@ async function removeContainer(target: ContainerTarget): Promise<void> {
 // Track the active logs stream per container id so reopening logs replaces
 // the old stream instead of leaking a forever-tail docker process.
 const activeLogStreams = new Map<string, vscode.Disposable>();
+let logStreamSeq = 0;
+const latestLogRequest = new Map<string, number>();
 
 /**
  * Stream `docker logs -f` for a container into an Output channel.
  *
  * The exec runs on the apex side (where the container's daemon lives and
  * `getDockerPath()` resolves), and the channel is UI-side, so this works
- * in every state - including State 4 (apex -> SSH -> devcontainer), where a
- * terminal would open inside the devcontainer on the SSH host and couldn't
- * reach the apex's docker/wslc.
+ * in every state, including a devcontainer over SSH (apex -> SSH ->
+ * devcontainer), where a terminal would open inside the devcontainer on the
+ * SSH host and couldn't reach the apex's docker/wslc.
  *
  * Reopening logs for the same container kills the prior stream and replaces
  * it, so `docker logs -f` doesn't pile up forever-tail processes.
@@ -403,6 +435,8 @@ const activeLogStreams = new Map<string, vscode.Disposable>();
 async function showContainerLogs(target: ContainerTarget): Promise<void> {
   const containerId = target.containerId;
   if (!containerId) return;
+  const reqId = ++logStreamSeq;
+  latestLogRequest.set(containerId, reqId);
   const existing = activeLogStreams.get(containerId);
   if (existing) {
     existing.dispose();
@@ -411,13 +445,31 @@ async function showContainerLogs(target: ContainerTarget): Promise<void> {
   const docker = getDockerPath();
   const channel = vscode.window.createOutputChannel(`logs: ${target.label}`);
   channel.show(true);
-  const child = dockerSpawn(docker, ["logs", "-f", containerId], {
+  const child = await dockerSpawn(docker, ["logs", "-f", containerId], {
     stdio: ["ignore", "pipe", "pipe"],
   });
-  child.stdout?.on("data", (d: Buffer) => channel.append(d.toString()));
-  child.stderr?.on("data", (d: Buffer) => channel.append(d.toString()));
+  // If another logs request superseded this one while dockerSpawn was pending,
+  // tear down this stale child and channel instead of overwriting the newer one.
+  if (latestLogRequest.get(containerId) !== reqId) {
+    try {
+      child.kill();
+    } catch {
+      /* already exited */
+    }
+    channel.dispose();
+    return;
+  }
+  let disposed = false;
+  child.stdout?.on("data", (d: Buffer) => {
+    if (!disposed) channel.append(d.toString());
+  });
+  child.stderr?.on("data", (d: Buffer) => {
+    if (!disposed) channel.append(d.toString());
+  });
   const dispose: vscode.Disposable = {
     dispose: () => {
+      if (disposed) return;
+      disposed = true;
       try {
         child.kill();
       } catch {
@@ -427,8 +479,12 @@ async function showContainerLogs(target: ContainerTarget): Promise<void> {
     },
   };
   child.on("exit", () => {
-    activeLogStreams.delete(containerId);
-    channel.appendLine("\n[logs stream ended]");
+    if (activeLogStreams.get(containerId) === dispose) {
+      activeLogStreams.delete(containerId);
+    }
+    if (!disposed) {
+      channel.appendLine("\n[logs stream ended]");
+    }
   });
   activeLogStreams.set(containerId, dispose);
 }

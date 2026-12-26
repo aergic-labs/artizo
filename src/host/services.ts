@@ -29,8 +29,7 @@ import type { WorkflowDependencies } from "../workflows/types";
 import { GitConfigCopier } from "../credentials/gitConfigCopier";
 import { ExtensionInstaller } from "../extensions/extensionInstaller";
 import { getPlatformAdapter } from "../platform";
-import { isInDevContainerWindow, getTier } from "./state";
-import { ExecutionTier } from "./state";
+import { isInDevContainerWindow } from "./state";
 import { patchArgvContent } from "./argvPatch";
 import type { Host } from "./host";
 
@@ -45,6 +44,7 @@ import { FolderHistoryManager } from "../remote/folderHistory";
  */
 export interface ExtensionSettings {
   dockerPath: string;
+  dockerRemotePath: string;
   wslcPath: string;
   useWslcIfInstalled: boolean;
 }
@@ -56,6 +56,7 @@ export function readSettings(): ExtensionSettings {
   const config = vscode.workspace.getConfiguration("artizo");
   return {
     dockerPath: config.get<string>("dockerPath", "docker"),
+    dockerRemotePath: config.get<string>("dockerRemotePath", "docker"),
     wslcPath: config.get<string>("wslcPath", "wslc"),
     useWslcIfInstalled: config.get<boolean>("useWslcIfInstalled", false),
   };
@@ -248,50 +249,38 @@ export function createBuildLogTerminal(context: vscode.ExtensionContext): {
 export async function ensureResolversAvailable(): Promise<boolean> {
   const logger = getLogger();
 
-  // If we're the workspace-side extension on an SSH remote, the apex-side
-  // sideload already patched argv.json (or tried to). Don't pop the modal
-  // here - it would trap the user in a restart loop on the remote box.
-  const tier = getTier();
-  if (tier.tier === ExecutionTier.RemoteSSH && tier.owner === "workspace") {
-    logger.info(
-      "ensureResolversAvailable: workspace-side on SSH remote, skipping modal",
+  // Name the running product, not the fork-config name. The latter falls back
+  // to "VSCodium" on forks we do not recognize (e.g. Cursor), so the restart
+  // prompt would tell the user to restart the wrong app.
+  const adapter = await getPlatformAdapter();
+  const runtimeName = vscode.env.appName || adapter.name;
+
+  const promptRestart = async (logLine: string): Promise<boolean> => {
+    logger.info(logLine);
+    const action = await vscode.window.showErrorMessage(
+      `${BRAND}: A full restart of ${runtimeName} is required to enable remote container support. Please quit and reopen ${runtimeName}.`,
+      { modal: true },
+      `Quit ${runtimeName}`,
     );
-    return false;
-  }
+    if (action === `Quit ${runtimeName}`) {
+      await vscode.commands.executeCommand("workbench.action.quit");
+    }
+    return true;
+  };
 
   const argvPatched = await ensureArgvProposedApi(
     {} as vscode.ExtensionContext,
   );
 
   if (argvPatched) {
-    const adapter = await getPlatformAdapter();
-    logger.info("argv.json patched, prompting for restart");
-    const action = await vscode.window.showErrorMessage(
-      `${BRAND}: A full restart of ${adapter.name} is required to enable remote container support. Please quit and reopen ${adapter.name}.`,
-      { modal: true },
-      `Quit ${adapter.name}`,
-    );
-    if (action === `Quit ${adapter.name}`) {
-      await vscode.commands.executeCommand("workbench.action.quit");
-    }
-    return true;
+    return promptRestart("argv.json patched, prompting for restart");
   }
 
   if (
     typeof (vscode.workspace as any).registerRemoteAuthorityResolver !==
     "function"
   ) {
-    const adapter = await getPlatformAdapter();
-    logger.info("resolvers API not available, full restart required");
-    const action = await vscode.window.showErrorMessage(
-      `${BRAND}: A full restart of ${adapter.name} is required to enable remote container support. Please quit and reopen ${adapter.name}.`,
-      { modal: true },
-      `Quit ${adapter.name}`,
-    );
-    if (action === `Quit ${adapter.name}`) {
-      await vscode.commands.executeCommand("workbench.action.quit");
-    }
-    return true;
+    return promptRestart("resolvers API not available, full restart required");
   }
 
   return false;
@@ -309,12 +298,12 @@ export function registerResolverEarly(
   context: vscode.ExtensionContext,
 ): RemoteAuthorityResolver {
   const resolver = new RemoteAuthorityResolver({
-    extensionPath: context.extensionPath,
     context,
   });
   registerAuthorityResolver(context, resolver);
-  // Ensure SSH tunnels spawned by the State 4 proxy path are torn down on
-  // extension deactivation so we don't leave orphaned `ssh -L` processes.
+  // Ensure SSH tunnels spawned by the devcontainer-over-SSH proxy path are
+  // torn down on extension deactivation so we don't leave orphaned `ssh -L`
+  // processes.
   context.subscriptions.push({ dispose: () => resolver.dispose() });
   getLogger().info("Authority resolver registered (early)");
   return resolver;
@@ -422,6 +411,7 @@ export function createServices(
     extensionInstaller,
     folderHistory,
   };
+
 
   // Register tree views, sidebar, and config watcher (local only)
   const sidebarProvider = new SidebarProvider(

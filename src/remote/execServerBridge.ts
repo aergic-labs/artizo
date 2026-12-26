@@ -6,10 +6,8 @@
 /** Local TCP bridge that forwards connections to an ExecServer's tcpConnect(). */
 
 import * as net from "node:net";
-import * as fs from "node:fs";
-import * as path from "node:path";
-import * as os from "node:os";
-import { pickFreePort, type TunnelController } from "./sshTunnel";
+import { getLogger } from "../utils/logger";
+import type { TunnelController } from "./sshTunnel";
 
 /** Minimal interface for the ExecServer stream returned by tcpConnect(). */
 interface ExecServerStream {
@@ -24,15 +22,53 @@ export interface ExecServer {
     stream: ExecServerStream;
     done: Promise<void>;
   }>;
-  spawn?: (cmd: string, args: string[], opts?: Record<string, unknown>) => Promise<unknown>;
-  fs?: unknown;
+  spawn?: (
+    cmd: string,
+    args: string[],
+    opts?: Record<string, unknown>,
+  ) => Promise<SpawnedCommand>;
+  env?: () => Promise<{
+    env: Record<string, string>;
+    osPlatform: string;
+    osRelease?: string;
+  }>;
+  fs?: RemoteFs;
 }
 
-/** File-based logger for the bridge. */
+/** Process handle from `ExecServer.spawn`. */
+export interface SpawnedCommand {
+  stdin: { write(data: Uint8Array): void; end(): void };
+  stdout: {
+    onDidReceiveMessage(cb: (d: Uint8Array) => void): void;
+    onEnd: Promise<void>;
+  };
+  stderr: {
+    onDidReceiveMessage(cb: (d: Uint8Array) => void): void;
+    onEnd: Promise<void>;
+  };
+  onExit: Promise<{ status: number; message?: string }>;
+}
+
+/** Remote file system from `ExecServer.fs`. */
+export interface RemoteFs {
+  mkdirp(path: string): Promise<void>;
+  write(path: string): Promise<{
+    stream: { write(data: Uint8Array): void; end(): void };
+    done: Promise<void>;
+  }>;
+  read(path: string): Promise<{
+    onDidReceiveMessage(cb: (d: Uint8Array) => void): void;
+    onEnd: Promise<void>;
+  }>;
+  stat(path: string): Promise<{ type: number; size: number; mtime: number; ctime: number }>;
+  rm(path: string): Promise<void>;
+  rename(fromPath: string, toPath: string): Promise<void>;
+  readdir(path: string): Promise<Array<{ name: string; type: number }>>;
+}
+
 function log(msg: string): void {
   try {
-    const logFile = path.join(os.tmpdir(), "artizo-resolver.log");
-    fs.appendFileSync(logFile, `[${new Date().toISOString()}] [Bridge] ${msg}\n`);
+    getLogger().debug(`[Bridge] ${msg}`);
   } catch {
     /* diagnostics only */
   }
@@ -43,16 +79,23 @@ function log(msg: string): void {
  * execServer.tcpConnect(host, port). Each accepted connection gets a
  * new tcpConnect stream; data is piped bidirectionally.
  *
- * This replaces ssh -L when an ExecServer is available. The resolver
- * already authenticated, so no password prompt appears.
+ * The resolver already authenticated, so no password prompt appears.
  */
 export async function startExecServerBridge(
   execServer: ExecServer,
   remoteHost: string,
   remotePort: number,
 ): Promise<TunnelController> {
-  log(`starting bridge to ${remoteHost}:${remotePort}`);
-  const localPort = await pickFreePort();
+  return startBridge(`tcp:${remoteHost}:${remotePort}`, () =>
+    execServer.tcpConnect(remoteHost, remotePort),
+  );
+}
+
+async function startBridge(
+  label: string,
+  connect: () => Promise<{ stream: ExecServerStream; done: Promise<void> }>,
+): Promise<TunnelController> {
+  log(`starting bridge to ${label}`);
   const connections = new Set<net.Socket>();
   let connId = 0;
 
@@ -61,46 +104,52 @@ export async function startExecServerBridge(
   }, (localSocket) => {
     const id = ++connId;
     connections.add(localSocket);
-    log(`conn ${id}: accepted from ${localSocket.remoteAddress}:${localSocket.remotePort}`);
 
-    execServer
-      .tcpConnect(remoteHost, remotePort)
+    // Attach close/error before connect() resolves so an early socket error
+    // cannot crash the extension host and an early close tears down the stream.
+    let closedEarly = false;
+    let remoteStream: ExecServerStream | undefined;
+    const cleanupLocal = () => {
+      closedEarly = true;
+      connections.delete(localSocket);
+      if (remoteStream) {
+        try { remoteStream.end(); } catch { /* best effort */ }
+      }
+    };
+    localSocket.on("close", cleanupLocal);
+    localSocket.on("error", cleanupLocal);
+
+    connect()
       .then(({ stream, done }: { stream: ExecServerStream; done: Promise<void> }) => {
-        log(`conn ${id}: tcpConnect succeeded`);
-        let bytesIn = 0;
-        let bytesOut = 0;
+        if (closedEarly || localSocket.destroyed) {
+          try { stream.end(); } catch { /* best effort */ }
+          return;
+        }
+        remoteStream = stream;
 
         // local -> remote
         localSocket.on("data", (chunk: Buffer) => {
-          bytesOut += chunk.length;
-          log(`conn ${id}: local->remote ${chunk.length}B (total out=${bytesOut})`);
-          stream.write(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+          try {
+            stream.write(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+          } catch {
+            localSocket.destroy();
+          }
+        });
+        localSocket.on("end", () => {
+          try { stream.end(); } catch { /* best effort */ }
         });
         // remote -> local
         stream.onDidReceiveMessage((data: Uint8Array) => {
-          bytesIn += data.byteLength;
-          log(`conn ${id}: remote->local ${data.byteLength}B (total in=${bytesIn})`);
-          localSocket.write(Buffer.from(data.buffer, data.byteOffset, data.byteLength));
-        });
-        // cleanup
-        localSocket.on("close", () => {
-          log(`conn ${id}: local closed (in=${bytesIn} out=${bytesOut})`);
-          try { stream.end(); } catch { /* best effort */ }
-          connections.delete(localSocket);
-        });
-        localSocket.on("error", (err: Error) => {
-          log(`conn ${id}: local error: ${err.message}`);
-          try { stream.end(); } catch { /* best effort */ }
-          connections.delete(localSocket);
+          if (!localSocket.destroyed) {
+            localSocket.write(Buffer.from(data.buffer, data.byteOffset, data.byteLength));
+          }
         });
         // Resume now that listeners are attached. With pauseOnConnect, the
         // socket was paused since accept. Resuming before the "data" listener
         // exists would discard any data the client already sent.
         localSocket.resume();
-        log(`conn ${id}: resumed local socket`);
         done.then(() => {
-          log(`conn ${id}: remote stream ended (in=${bytesIn} out=${bytesOut})`);
-          localSocket.destroy();
+          if (!localSocket.destroyed) localSocket.end();
           connections.delete(localSocket);
         }).catch((err: unknown) => {
           log(`conn ${id}: remote stream error: ${err instanceof Error ? err.message : String(err)}`);
@@ -109,17 +158,24 @@ export async function startExecServerBridge(
         });
       })
       .catch((err: unknown) => {
-        log(`conn ${id}: tcpConnect failed: ${err instanceof Error ? err.message : String(err)}`);
+        log(`conn ${id}: connect failed: ${err instanceof Error ? err.message : String(err)}`);
         localSocket.destroy();
         connections.delete(localSocket);
       });
   });
 
   await new Promise<void>((resolve, reject) => {
-    server.listen(localPort, "127.0.0.1", () => resolve());
-    server.once("error", reject);
+    const onStartupError = (err: Error) => reject(err);
+    server.once("error", onStartupError);
+    server.listen(0, "127.0.0.1", () => {
+      server.removeListener("error", onStartupError);
+      server.on("error", (err) => log(`server error: ${err.message}`));
+      resolve();
+    });
   });
 
+  const addr = server.address();
+  const localPort = typeof addr === "object" && addr ? addr.port : 0;
   log(`listening on 127.0.0.1:${localPort}`);
 
   let stopped = false;

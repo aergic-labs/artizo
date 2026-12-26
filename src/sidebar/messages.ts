@@ -26,6 +26,9 @@ export interface ConfigToggles {
 
 export interface PortEntry {
   port: number;
+  /** Container-side host for a "host:port" entry. */
+  host?: string;
+  /** Label from portsAttributes, the spec mechanism for labels. */
   label: string;
 }
 
@@ -75,6 +78,12 @@ export interface UpdateVolumesMessage {
   volumes: VolumeInfo[];
 }
 
+export interface HostInfoMessage {
+  type: "hostInfo";
+  hostname: string;
+  os: string;
+}
+
 // Webview -> Extension
 export type WebviewMessage =
   | { type: "ready" }
@@ -85,7 +94,7 @@ export type WebviewMessage =
       mountPath?: string;
     }
   | { type: "toggleSoftware"; featureRef: string; enabled: boolean }
-  | { type: "addPort"; port: number; label: string }
+  | { type: "addPort"; port: number; host?: string; label: string }
   | { type: "removePort"; index: number }
   | { type: "addExtension"; extensionId: string }
   | { type: "removeExtension"; index: number }
@@ -149,6 +158,7 @@ export type HostMessage =
   | { type: "configMissing"; managed: true; aiAvailable?: boolean }
   | UpdateContainersMessage
   | UpdateVolumesMessage
+  | HostInfoMessage
   | { type: "expandSection"; section: string }
   | { type: "updateCommands"; commands: CommandInfo[] }
   | {

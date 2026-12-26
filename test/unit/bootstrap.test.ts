@@ -42,11 +42,18 @@ function testTarball(): Buffer {
 
 function makeChild() {
   const c = new EventEmitter() as any;
-  c.stdin = { write: vi.fn(), end: vi.fn() };
+  const stdin = new EventEmitter() as any;
+  stdin.write = vi.fn();
+  stdin.end = vi.fn();
+  c.stdin = stdin;
   c.stdout = new EventEmitter();
   c.stderr = new EventEmitter();
+  c.kill = vi.fn(() => true);
   return c;
 }
+
+/** Let async methods attach their listeners before the test emits events. */
+const flush = () => new Promise((r) => setImmediate(r));
 
 describe("parseHome", () => {
   it("extracts HOME", () => expect(parseHome("HOME=/x\n")).toBe("/x"));
@@ -83,6 +90,7 @@ describe("ContainerBootstrap methods", () => {
       c = makeChild();
     s.mockReturnValue(c);
     const p = boot(s).bootstrapBusybox("c1", "x64");
+    await flush();
     c.emit("close", 0);
     await p;
     expect(s).toHaveBeenCalledWith(
@@ -98,6 +106,7 @@ describe("ContainerBootstrap methods", () => {
       c = makeChild();
     s.mockReturnValue(c);
     const p = boot(s).deployTools("c1");
+    await flush();
     c.emit("close", 0);
     await p;
     expect(s).toHaveBeenCalledWith("docker", [
@@ -124,6 +133,7 @@ describe("ContainerBootstrap methods", () => {
       return { on: vi.fn() };
     });
     const p = boot(s, f).runSetup("c1", "https://x", "/tmp/.kiro");
+    await flush();
     c.stdout.emit("data", Buffer.from("HOME=/app\n"));
     c.emit("close", 0);
     expect((await p).home).toBe("/app");
@@ -143,6 +153,7 @@ describe("ContainerBootstrap methods", () => {
       return { on: vi.fn() };
     });
     const p = boot(s, f).runSetup("c1", "https://x", "/tmp/.trae");
+    await flush();
     c.emit("close", 0);
     expect((await p).home).toBe("/root");
   });
@@ -167,6 +178,7 @@ describe("ContainerBootstrap methods", () => {
       "/tmp/.kiro",
       [{ path: ".aws/sso/cache/k.json", content: "secret-token" }],
     );
+    await flush();
     c.emit("close", 0);
     await p;
 
@@ -184,6 +196,55 @@ describe("ContainerBootstrap methods", () => {
     expect(c.stdin.write).toHaveBeenCalledWith(tgz);
   });
 
+  it("bootstrapBusybox rejects when the transport dies", async () => {
+    const s = vi.fn(),
+      c = makeChild();
+    s.mockReturnValue(c);
+    const p = boot(s).bootstrapBusybox("c1", "x64");
+    await flush();
+    c.emit("error", new Error("connection closed before exit frame"));
+    await expect(p).rejects.toThrow(/connection closed before exit frame/);
+  });
+
+  it("runSetup rejects when the transport dies mid-stream", async () => {
+    const s = vi.fn(),
+      c = makeChild();
+    s.mockReturnValue(c);
+    const f = vi.fn((_url: string, cb: Function) => {
+      const r: any = new EventEmitter();
+      r.statusCode = 200;
+      r.headers = {};
+      cb(r);
+      r.emit("data", testTarball());
+      r.emit("end");
+      return { on: vi.fn() };
+    });
+    const p = boot(s, f).runSetup("c1", "https://x", "/tmp/.kiro");
+    await flush();
+    // setup.sh hangs waiting for stdin, then the ssh transport drops.
+    c.emit("error", new Error("connection closed before exit frame"));
+    await expect(p).rejects.toThrow(/connection closed before exit frame/);
+  });
+
+  it("runSetup rejects when stdin errors", async () => {
+    const s = vi.fn(),
+      c = makeChild();
+    s.mockReturnValue(c);
+    const f = vi.fn((_url: string, cb: Function) => {
+      const r: any = new EventEmitter();
+      r.statusCode = 200;
+      r.headers = {};
+      cb(r);
+      r.emit("data", testTarball());
+      r.emit("end");
+      return { on: vi.fn() };
+    });
+    const p = boot(s, f).runSetup("c1", "https://x", "/tmp/.kiro");
+    await flush();
+    c.stdin.emit("error", new Error("write EPIPE"));
+    await expect(p).rejects.toThrow(/write EPIPE/);
+  });
+
   it("runSetup throws on non-zero exit", async () => {
     const s = vi.fn(),
       c = makeChild();
@@ -198,6 +259,7 @@ describe("ContainerBootstrap methods", () => {
       return { on: vi.fn() };
     });
     const p = boot(s, f).runSetup("c1", "https://x", "/tmp/.kiro");
+    await flush();
     c.emit("close", 1);
     await expect(p).rejects.toThrow("Setup script failed");
   });
@@ -228,6 +290,7 @@ describe("ContainerBootstrap methods", () => {
     const tgz = testTarball();
 
     const p = boot(s, f).runSetup("c1", "https://x", "/tmp/.kiro");
+    await flush();
     c.stdout.emit("data", Buffer.from("HOME=/app\n"));
     c.emit("close", 0);
 

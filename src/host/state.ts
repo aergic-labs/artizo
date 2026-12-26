@@ -68,13 +68,26 @@ function isDevcontainerName(remoteName: string): boolean {
 }
 
 /**
+ * True when a full authority's scheme is an SSH-class remote: not a
+ * devcontainer and not an unsupported remote. Used to decide whether the
+ * parent authority can be handed to `getRemoteExecServer`.
+ */
+export function isSshClassAuthority(authority: string | undefined): boolean {
+  if (!authority) return false;
+  const plus = authority.indexOf("+");
+  if (plus === -1) return false;
+  const scheme = authority.substring(0, plus);
+  return !isDevcontainerName(scheme) && !UNSUPPORTED_REMOTES.has(scheme);
+}
+
+/**
  * Classify a devcontainer window's parent remote by decoding its authority.
  *
- * State-4 (devcontainer-over-SSH) authorities encode a `{ proxy: true, ... }`
- * JSON payload; a local devcontainer encodes a plain host path (or a container
- * name for attached-container). Presence of the proxy payload means the parent
- * is an SSH host. No cross-host call is needed - the discriminator is already
- * in the bare authority.
+ * Devcontainer-over-SSH authorities encode a JSON payload (`v: 1` with `via`,
+ * or legacy `proxy: true`); a local devcontainer encodes a plain host path
+ * (or a container name for attached-container). Presence of the payload means
+ * the parent is an SSH host. No cross-host call is needed - the discriminator
+ * is already in the bare authority.
  */
 function devcontainerParent(
   remoteAuthority: string | undefined,
@@ -83,8 +96,8 @@ function devcontainerParent(
   try {
     const { id } = decodeAuthority(remoteAuthority);
     if (id.startsWith("{")) {
-      const payload = JSON.parse(id) as { proxy?: unknown };
-      if (payload.proxy === true) return "ssh-remote";
+      const payload = JSON.parse(id) as { proxy?: unknown; v?: unknown };
+      if (payload.v === 1 || payload.proxy === true) return "ssh-remote";
     }
   } catch {
     /* malformed/undecodable authority: treat as a local devcontainer */
@@ -108,10 +121,10 @@ export function isDevContainerTier(tier: ExecutionTier): boolean {
  * may fall back to UI-only even when ["workspace","ui"] is declared.
  *
  * Devcontainer tiers are distinguished by decoding the bare authority: a
- * State-4 (devcontainer-over-SSH) authority carries a `{ proxy: true, ... }`
- * payload, while a local devcontainer encodes a plain host path (or container
- * id for attached). Proxy payload => RemoteSSHDevContainer (parentRemote
- * "ssh-remote"); otherwise LocalDevContainer (parentRemote "host").
+ * devcontainer-over-SSH authority carries a JSON payload (`v: 1` with `via`,
+ * or legacy `proxy: true`), while a local devcontainer encodes a plain host
+ * path (or container id for attached). Payload => RemoteSSHDevContainer
+ * (parentRemote "ssh-remote"); otherwise LocalDevContainer ("host").
  */
 export function detectTier(
   extensionKind: vscode.ExtensionKind | undefined,
@@ -127,6 +140,16 @@ export function detectTier(
     remoteAuthority = (vscode.env as any).remoteAuthority as string | undefined;
   } catch {
     remoteAuthority = undefined;
+  }
+  if (!remoteAuthority) {
+    // `env.remoteAuthority` is undefined when no remote extension host exists
+    // (every installed extension is UI-only). The workspace folder URI still
+    // carries the authority, so use it. Without this, `cacheExecServer` has no
+    // authority to hand to `getRemoteExecServer` and silently gives up.
+    const folder = vscode.workspace?.workspaceFolders?.[0]?.uri;
+    if (folder?.scheme === "vscode-remote" && folder.authority) {
+      remoteAuthority = folder.authority;
+    }
   }
 
   // Tier 1: no remote - local host.
@@ -144,7 +167,7 @@ export function detectTier(
   // Tiers 2 / 4: inside a devcontainer.
   // Workspace-side bails in the activation guard; if we're here and running,
   // we're UI-side (on the parent host, which has Docker for local; for the
-  // SSH case the parent is the SSH host reached via the State-4 relay).
+  // SSH case the parent is the SSH host behind the relay).
   if (isDevcontainerName(remoteName)) {
     const parentRemote = devcontainerParent(remoteAuthority);
     return {
@@ -174,12 +197,12 @@ export function detectTier(
 
   // Tier 3: SSH-class remote (ssh-remote and variants across forks).
   // Workspace-side (on the remote host) owns lifecycle.
-  // UI-side here means VS Code didn't start the workspace extension - broken,
-  // the UI host can't reach Docker. Owner is "none" to signal this.
+  // UI-side owns lifecycle too: it reaches Docker on the SSH host through the
+  // ExecServer.
   return {
     tier: ExecutionTier.RemoteSSH,
     owner:
-      extensionKind === vscode.ExtensionKind.Workspace ? "workspace" : "none",
+      extensionKind === vscode.ExtensionKind.Workspace ? "workspace" : "ui",
     remoteName,
     remoteAuthority,
     extensionKind,

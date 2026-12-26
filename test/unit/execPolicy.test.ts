@@ -5,10 +5,12 @@
 
 import { describe, it, expect, vi, beforeEach } from "vitest";
 
-const { mockExecFilePromise, mockConfigGet } = vi.hoisted(() => ({
-  mockExecFilePromise: vi.fn(),
-  mockConfigGet: vi.fn(),
-}));
+const { mockExecFilePromise, mockConfigGet, mockGetActiveExecServer } =
+  vi.hoisted(() => ({
+    mockExecFilePromise: vi.fn(),
+    mockConfigGet: vi.fn(),
+    mockGetActiveExecServer: vi.fn(),
+  }));
 
 vi.mock("vscode", () => ({
   workspace: {
@@ -20,6 +22,10 @@ vi.mock("vscode", () => ({
 
 vi.mock("../../src/utils/dockerUtils.js", () => ({
   execFilePromise: mockExecFilePromise,
+}));
+
+vi.mock("../../src/remote/execServerCache", () => ({
+  getActiveExecServer: mockGetActiveExecServer,
 }));
 
 import {
@@ -36,6 +42,8 @@ describe("execPolicy", () => {
     mockExecFilePromise.mockReset();
     mockConfigGet.mockReset();
     mockConfigGet.mockReturnValue("docker");
+    mockGetActiveExecServer.mockReset();
+    mockGetActiveExecServer.mockReturnValue(undefined);
     configureRuntimeKind("docker");
   });
 
@@ -57,6 +65,22 @@ describe("execPolicy", () => {
 
     it("falls back to 'docker' when dockerPath setting is absent", () => {
       mockConfigGet.mockImplementation((_k: string, fallback: string) => fallback);
+      expect(getDockerPath()).toBe("docker");
+    });
+
+    it("reads artizo.dockerRemotePath when an ExecServer is active", () => {
+      mockGetActiveExecServer.mockReturnValue({ spawn: vi.fn() });
+      mockConfigGet.mockImplementation((key: string, fallback: string) =>
+        key === "dockerRemotePath" ? "/remote/bin/docker" : fallback,
+      );
+      expect(getDockerPath()).toBe("/remote/bin/docker");
+    });
+
+    it("ignores dockerRemotePath when no ExecServer is active", () => {
+      mockGetActiveExecServer.mockReturnValue(undefined);
+      mockConfigGet.mockImplementation((key: string, fallback: string) =>
+        key === "dockerRemotePath" ? "/remote/bin/docker" : fallback,
+      );
       expect(getDockerPath()).toBe("docker");
     });
   });

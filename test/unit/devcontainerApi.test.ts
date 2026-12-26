@@ -24,12 +24,30 @@ vi.mock("../../src/utils/logger", () => ({
 }));
 
 import {
+  applyLegacyBuilder,
   withDefaults,
   dotfilesFromConfig,
 } from "../../src/devcontainer/api";
 import { configureRuntimeKind } from "../../src/docker/execPolicy";
 
 describe("devcontainer/api", () => {
+  describe("applyLegacyBuilder", () => {
+    const options = withDefaults({
+      workspaceFolder: "/ws",
+      log: () => {},
+    });
+
+    it("leaves options untouched when disabled", () => {
+      expect(applyLegacyBuilder(options, false)).toBe(options);
+      expect(options.useBuildKit).toBe("auto");
+    });
+
+    it("forces useBuildKit never when enabled, without mutating the input", () => {
+      const out = applyLegacyBuilder(options, true);
+      expect(out.useBuildKit).toBe("never");
+      expect(options.useBuildKit).toBe("auto");
+    });
+  });
   describe("withDefaults", () => {
     it("fills all defaults for minimal input", () => {
       const log = vi.fn();

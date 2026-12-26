@@ -3,10 +3,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, vi, beforeEach } from "vitest";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
+import { createHash } from "node:crypto";
 
 // Mock vscode (required by the logger import chain)
 vi.mock("vscode", () => ({
@@ -19,443 +20,402 @@ vi.mock("vscode", () => ({
   },
 }));
 
-vi.mock("node:child_process", () => ({
-  spawn: vi.fn(() => ({
-    pid: 12345,
-    unref: vi.fn(),
-    on: vi.fn(),
-  })),
-}));
-
-import { spawn } from "node:child_process";
 import {
-  decodeSshAuthority,
-  ensureRelayDir,
   relayBaseDir,
-  relayFileStem,
+  relayScriptPath,
+  readRelayMeta,
+  stableMetaPath,
+  stablePidPath,
   startRelayDaemon,
-  writeRelayScript,
+  type StableWorkspaceIdentity,
 } from "../../src/remote/containerProxy";
+import type { ExecServer } from "../../src/remote/execServerBridge";
 
-const mockSpawn = vi.mocked(spawn);
+/** A stateful fake ExecServer backed by an in-memory file map. */
+interface FakeExecServer extends ExecServer {
+  files: Map<string, string>;
+  spawnCalls: Array<{ cmd: string; args: string[] }>;
+  killCalls: Array<string[]>;
+}
 
-/** Build a valid ssh-remote+<hex> authority from a hostName/user object. */
-function makeSshAuthority(hostName: string, user: string): string {
-  const json = JSON.stringify({ hostName, user });
-  const hex = Buffer.from(json, "utf-8").toString("hex");
-  return `ssh-remote+${hex}`;
+const TEST_UID = 1000;
+
+function makeFakeExecServer(opts: {
+  live?: boolean;
+  uid?: number;
+  dirOk?: boolean;
+  metaOk?: boolean;
+  spawnExitStatus?: number;
+  spawnStderr?: string;
+  onSpawn?: (cmd: string, args: string[], files: Map<string, string>) => void;
+} = {}): FakeExecServer {
+  const files = new Map<string, string>();
+  const spawnCalls: Array<{ cmd: string; args: string[] }> = [];
+  const killCalls: Array<string[]> = [];
+  const uid = opts.uid ?? TEST_UID;
+  const dirOk = opts.dirOk ?? true;
+  const metaOk = opts.metaOk ?? true;
+  const makeStreamResult = (out: string, status: number) => ({
+    stdin: { write: vi.fn(), end: vi.fn() },
+    stdout: {
+      onDidReceiveMessage: (cb: (d: Uint8Array) => void) => {
+        if (out) cb(new Uint8Array(Buffer.from(out, "utf-8")));
+      },
+      onEnd: Promise.resolve(),
+    },
+    stderr: { onDidReceiveMessage: vi.fn(), onEnd: Promise.resolve() },
+    onExit: Promise.resolve({ status }),
+  });
+  const server: FakeExecServer = {
+    files,
+    spawnCalls,
+    killCalls,
+    tcpConnect: vi.fn(async () => {
+      if (opts.live) {
+        return {
+          stream: {
+            write: vi.fn(),
+            end: vi.fn(),
+            onDidReceiveMessage: vi.fn(),
+          },
+          done: Promise.resolve(),
+        };
+      }
+      throw new Error("ECONNREFUSED");
+    }),
+    env: vi.fn(async () => ({
+      env: { HOME: "/home/dev" },
+      osPlatform: "linux",
+    })),
+    fs: {
+      mkdirp: vi.fn(async () => {}),
+      write: vi.fn(async (p: string) => {
+        let content = "";
+        return {
+          stream: {
+            write: (d: Uint8Array) => {
+              content += Buffer.from(d).toString("utf-8");
+            },
+            end: () => {
+              files.set(p, content);
+            },
+          },
+          done: Promise.resolve(),
+        };
+      }),
+      read: vi.fn(async (p: string) => {
+        if (!files.has(p)) throw new Error(`ENOENT: ${p}`);
+        const content = files.get(p)!;
+        return {
+          onDidReceiveMessage: (cb: (d: Uint8Array) => void) => {
+            cb(new Uint8Array(Buffer.from(content)));
+          },
+          onEnd: Promise.resolve(),
+        };
+      }),
+      stat: vi.fn(async (p: string) => {
+        if (!files.has(p)) throw new Error(`ENOENT: ${p}`);
+        return { type: 1, size: 0, mtime: 0, ctime: 0 };
+      }),
+      rm: vi.fn(async (p: string) => {
+        files.delete(p);
+      }),
+      rename: vi.fn(async (from: string, to: string) => {
+        const v = files.get(from);
+        if (v !== undefined) {
+          files.set(to, v);
+          files.delete(from);
+        }
+      }),
+      readdir: vi.fn(async () => []),
+    },
+    spawn: vi.fn(async (cmd: string, args: string[]) => {
+      if (cmd === "id" && args[0] === "-u") {
+        return makeStreamResult(`${uid}\n`, 0);
+      }
+      if (cmd === "sh" && args[0] === "-c") {
+        const script = args[1] ?? "";
+        if (script.includes("mkdir -p -m 700")) {
+          return makeStreamResult("", dirOk ? 0 : 1);
+        }
+        if (script.includes('cat "$f"')) {
+          if (!metaOk) return makeStreamResult("", 1);
+          const m = script.match(/f='([^']+)'/);
+          const p = m?.[1];
+          if (p && files.has(p)) {
+            return makeStreamResult(files.get(p)!, 0);
+          }
+          return makeStreamResult("", 1);
+        }
+      }
+      if (cmd === "kill") {
+        killCalls.push(args);
+        return makeStreamResult("", 0);
+      }
+      spawnCalls.push({ cmd, args });
+      opts.onSpawn?.(cmd, args, files);
+      return {
+        stdin: { write: vi.fn(), end: vi.fn() },
+        stdout: { onDidReceiveMessage: vi.fn(), onEnd: Promise.resolve() },
+        stderr: {
+          onDidReceiveMessage: (cb: (d: Uint8Array) => void) => {
+            if (opts.spawnStderr) {
+              cb(new Uint8Array(Buffer.from(opts.spawnStderr, "utf-8")));
+            }
+          },
+          onEnd: Promise.resolve(),
+        },
+        onExit:
+          opts.spawnExitStatus !== undefined
+            ? Promise.resolve({ status: opts.spawnExitStatus })
+            : new Promise<{ status: number }>(() => {}),
+      };
+    }),
+  };
+  return server;
 }
 
 describe("containerProxy", () => {
-  beforeEach(() => {
-    vi.clearAllMocks();
-  });
-
-  describe("decodeSshAuthority", () => {
-    it("decodes a valid ssh-remote authority", () => {
-      const authority = makeSshAuthority("34.136.190.14", "dev");
-      const result = decodeSshAuthority(authority);
-      expect(result).toEqual({
-        sshHost: "34.136.190.14",
-        sshUser: "dev",
-        sshPort: 22,
-      });
-    });
-
-    it("returns undefined for undefined input", () => {
-      expect(decodeSshAuthority(undefined)).toBeUndefined();
-    });
-
-    it("returns undefined for non-ssh scheme", () => {
-      expect(decodeSshAuthority("wsl+abcdef")).toBeUndefined();
-      expect(decodeSshAuthority("attached-container+abcdef")).toBeUndefined();
-    });
-
-    it("returns undefined for authority without + separator", () => {
-      expect(decodeSshAuthority("ssh-remote")).toBeUndefined();
-    });
-
-    it("returns undefined for empty hex", () => {
-      // An invalid hex-JSON authority that doesn't look like a plain form
-      // (e.g. contains only whitespace) returns undefined.
-      expect(decodeSshAuthority("ssh-remote+   ")).toBeUndefined();
-    });
-
-    it("returns undefined for JSON missing hostName", () => {
-      const json = JSON.stringify({ user: "dev" });
-      const hex = Buffer.from(json, "utf-8").toString("hex");
-      expect(decodeSshAuthority(`ssh-remote+${hex}`)).toBeUndefined();
-    });
-
-    it("falls back to OS username when user is missing", () => {
-      const json = JSON.stringify({ hostName: "1.2.3.4" });
-      const hex = Buffer.from(json, "utf-8").toString("hex");
-      const result = decodeSshAuthority(`ssh-remote+${hex}`);
-      expect(result).toEqual({
-        sshHost: "1.2.3.4",
-        sshUser: os.userInfo().username,
-        sshPort: 22,
-      });
-    });
-
-    it("returns undefined for non-string hostName", () => {
-      const json = JSON.stringify({ hostName: 123, user: "dev" });
-      const hex = Buffer.from(json, "utf-8").toString("hex");
-      expect(decodeSshAuthority(`ssh-remote+${hex}`)).toBeUndefined();
-    });
-
-    it("handles ssh-remote fork variants (ssh-remote-foo)", () => {
-      const authority = makeSshAuthority("10.0.0.1", "root");
-      // Replace scheme prefix with a fork variant
-      const forkAuthority = authority.replace("ssh-remote+", "ssh-remote-foo+");
-      expect(decodeSshAuthority(forkAuthority)).toEqual({
-        sshHost: "10.0.0.1",
-        sshUser: "root",
-        sshPort: 22,
-      });
-    });
-
-    it("decodes a plain user@host authority", () => {
-      expect(decodeSshAuthority("ssh-remote+dev@example.com")).toEqual({
-        sshHost: "example.com",
-        sshUser: "dev",
-        sshPort: 22,
-      });
-    });
-
-    it("decodes a plain host authority with no user", () => {
-      const result = decodeSshAuthority("ssh-remote+example.com");
-      expect(result?.sshHost).toBe("example.com");
-      expect(result?.sshUser).toBe(os.userInfo().username);
-    });
-
-    it("decodes a plain user@host:port authority", () => {
-      expect(decodeSshAuthority("ssh-remote+dev@host.example:2222")).toEqual({
-        sshHost: "host.example",
-        sshUser: "dev",
-        sshPort: 2222,
-      });
-    });
-
-    it("decodes a plain host:port authority with no user", () => {
-      const result = decodeSshAuthority("ssh-remote+host.example:2222");
-      expect(result?.sshHost).toBe("host.example");
-      expect(result?.sshUser).toBe(os.userInfo().username);
-      expect(result?.sshPort).toBe(2222);
-    });
-
-    it("decodes a plain user@host authority with leading whitespace", () => {
-      expect(decodeSshAuthority("ssh-remote+ dev@example.com")).toEqual({
-        sshHost: "example.com",
-        sshUser: "dev",
-        sshPort: 22,
-      });
-    });
-
-    it("unescapes \\xNN sequences for uppercase hostnames", () => {
-      // VS Code lowercases the authority; uppercase letters are escaped.
-      const host = "MyHost.example";
-      const escaped = host.replace(
-        /[A-Z]/g,
-        (ch) => `\\x${ch.charCodeAt(0).toString(16).toLowerCase()}`,
-      );
-      expect(decodeSshAuthority(`ssh-remote+dev@${escaped}`)).toEqual({
-        sshHost: "MyHost.example",
-        sshUser: "dev",
-        sshPort: 22,
-      });
-    });
-
-    it("returns undefined for a plain authority without a host", () => {
-      expect(decodeSshAuthority("ssh-remote+")).toBeUndefined();
-    });
-
-    it("decodes a port from hex-JSON authority", () => {
-      const json = JSON.stringify({ hostName: "1.2.3.4", user: "dev", port: 2222 });
-      const hex = Buffer.from(json, "utf-8").toString("hex");
-      expect(decodeSshAuthority(`ssh-remote+${hex}`)).toEqual({
-        sshHost: "1.2.3.4",
-        sshUser: "dev",
-        sshPort: 2222,
-      });
-    });
-
-    it("falls back to port 22 when hex-JSON port is missing", () => {
-      const json = JSON.stringify({ hostName: "1.2.3.4", user: "dev" });
-      const hex = Buffer.from(json, "utf-8").toString("hex");
-      expect(decodeSshAuthority(`ssh-remote+${hex}`)?.sshPort).toBe(22);
-    });
-
-    it("ignores a non-numeric port in hex-JSON", () => {
-      const json = JSON.stringify({ hostName: "1.2.3.4", user: "dev", port: "bogus" });
-      const hex = Buffer.from(json, "utf-8").toString("hex");
-      expect(decodeSshAuthority(`ssh-remote+${hex}`)?.sshPort).toBe(22);
-    });
-  });
-
-  describe("relay dir and script", () => {
-    it("builds a per-user base dir and a safe file stem", () => {
-      expect(relayBaseDir(1000)).toBe("/tmp/artizo-1000");
-      expect(relayFileStem("../etc/passwd")).toBe("___etc_passwd");
-      expect(relayFileStem("a".repeat(80))).toHaveLength(64);
-    });
-
-    it("creates the private dir and accepts it on the second call", () => {
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relaydir-test-"));
-      fs.rmdirSync(dir);
-      try {
-        ensureRelayDir(dir);
-        ensureRelayDir(dir);
-        expect(fs.lstatSync(dir).isDirectory()).toBe(true);
-      } finally {
-        fs.rmSync(dir, { recursive: true, force: true });
-      }
-    });
-
-    it.skipIf(process.platform === "win32")(
-      "refuses a dir that is not mode 0700",
-      () => {
-        const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relaydir-open-"));
-        fs.chmodSync(dir, 0o755);
-        try {
-          expect(() => ensureRelayDir(dir)).toThrow(/0700/);
-        } finally {
-          fs.rmSync(dir, { recursive: true, force: true });
-        }
-      },
-    );
-
-    it.skipIf(process.platform === "win32")(
-      "refuses a symlink where the dir should be",
-      () => {
-        const base = fs.mkdtempSync(path.join(os.tmpdir(), "relaydir-link-"));
-        const real = path.join(base, "real");
-        const link = path.join(base, "link");
-        fs.mkdirSync(real);
-        fs.symlinkSync(real, link);
-        try {
-          expect(() => ensureRelayDir(link)).toThrow(/not a directory/);
-        } finally {
-          fs.rmSync(base, { recursive: true, force: true });
-        }
-      },
-    );
-
-    it.skipIf(process.platform === "win32")(
-      "writes the script without following a pre-planted symlink",
-      () => {
-        const dir = fs.mkdtempSync(path.join(os.tmpdir(), "relayscript-"));
-        const victim = path.join(dir, "victim");
-        const scriptPath = path.join(dir, "relay.mjs");
-        fs.writeFileSync(victim, "original", "utf-8");
-        fs.symlinkSync(victim, scriptPath);
-        try {
-          writeRelayScript(scriptPath, "console.log('relay')");
-          expect(fs.readFileSync(victim, "utf-8")).toBe("original");
-          expect(fs.lstatSync(scriptPath).isSymbolicLink()).toBe(false);
-          expect(fs.readFileSync(scriptPath, "utf-8")).toContain("relay");
-        } finally {
-          fs.rmSync(dir, { recursive: true, force: true });
-        }
-      },
-    );
-  });
-
   describe("startRelayDaemon", () => {
-    const relayBase = (): string => {
-      const uid = typeof process.getuid === "function" ? process.getuid() : 0;
-      return `/tmp/artizo-${uid}`;
-    };
+    const daemonSource = "// relay daemon test source";
+    let daemonPath: string;
+    let targetPath: string;
 
-    afterEach(() => {
-      // Clean up any files created in the private relay dir.
-      const tmp = relayBase();
-      if (!fs.existsSync(tmp)) return;
-      for (const f of fs.readdirSync(tmp)) {
-        if (f.startsWith("relay-") || f === "relay.mjs") {
-          try {
-            fs.unlinkSync(path.join(tmp, f));
-          } catch {
-            /* ignore */
-          }
-        }
-      }
-    });
+    const daemonHash = createHash("sha256")
+      .update(daemonSource)
+      .digest("hex")
+      .slice(0, 16);
 
-    it("spawns a detached node process and returns the port from meta file", async () => {
-      const containerId = "abc123";
-      const metaFile = path.join(relayBase(), `relay-${containerId}.meta.json`);
+    function makeIdentity(workspacePath: string): StableWorkspaceIdentity {
+      return {
+        hostWorkspacePath: "/home/dev/app",
+        workspacePath,
+      };
+    }
 
-      // The mocked spawn writes the meta file shortly after it's called,
-      // so waitForMetaFile picks it up.
-      mockSpawn.mockImplementation(() => {
-        // Simulate the daemon writing the meta file (JSON {port, nodePath}).
-        setTimeout(() => {
-          fs.writeFileSync(
-            metaFile,
-            JSON.stringify({ port: 54321, nodePath: process.execPath }),
-          );
-        }, 50);
-        return {
-          pid: 12345,
-          unref: vi.fn(),
-          on: vi.fn(),
-        } as any;
-      });
-
-      const result = await startRelayDaemon({
-        containerId,
+    function start(
+      execServer: ExecServer,
+      identity: StableWorkspaceIdentity,
+      extra: Partial<Parameters<typeof startRelayDaemon>[0]> = {},
+    ) {
+      return startRelayDaemon({
+        execServer,
+        hostNodePath: "/home/dev/.kiro-server/bin/abc/node",
+        logFile: "/home/dev/.artizo/logs/relay.log",
+        containerId: "abc123",
         containerPort: 38517,
-        nodePath: "/tmp/.trae-server/node",
+        nodePath: "/tmp/.artizo-server/abc/node",
         dockerPath: "docker",
+        identity,
+        relayScriptPath: daemonPath,
+        relayScriptTargetPath: targetPath,
+        ...extra,
       });
+    }
 
-      expect(result.relayPort).toBe(54321);
-      expect(result.pid).toBe(12345);
-      expect(result.pidFile).toContain(`relay-${containerId}.pid`);
-
-      // Verify spawn was called with detached: true
-      const spawnCall = mockSpawn.mock.calls[0];
-      expect(spawnCall[0]).toBe(process.execPath);
-      expect(spawnCall[2]).toMatchObject({
-        detached: true,
-        stdio: "ignore",
-      });
+    beforeEach(() => {
+      daemonPath = path.join(os.tmpdir(), "relay-daemon-src.cjs");
+      targetPath = path.join(os.tmpdir(), "relay-daemon-target.cjs");
+      fs.writeFileSync(daemonPath, daemonSource);
     });
 
-    it("throws if daemon does not report a port within timeout", async () => {
-      const containerId = "timeout-test";
+    it("spawns the relay through the ExecServer and returns the port", async () => {
+      const identity = makeIdentity("/workspaces/abc123");
+      const metaFile = stableMetaPath(identity, TEST_UID);
+      const execServer = makeFakeExecServer({
+        onSpawn: (_cmd, _args, files) => {
+          files.set(metaFile, JSON.stringify({ port: 12345, daemonHash }));
+        },
+      });
 
-      mockSpawn.mockImplementation(
-        () =>
-          ({
-            pid: 99999,
-            unref: vi.fn(),
-            on: vi.fn(),
-          }) as any,
+      const result = await start(execServer, identity);
+
+      expect(result.port).toBe(12345);
+      expect(result.metaFile).toBe(metaFile);
+      expect(result.pidFile).toBe(stablePidPath(identity, TEST_UID));
+      expect(execServer.spawnCalls).toHaveLength(1);
+      expect(execServer.spawnCalls[0].cmd).toBe(
+        "/home/dev/.kiro-server/bin/abc/node",
       );
+      expect(execServer.spawnCalls[0].args[0]).toBe(targetPath);
+    });
 
-      // Don't write the port file - should time out. Use a short timeout
-      // so the test doesn't take 10s.
+    it("throws if the relay never reports a port", async () => {
+      const identity = makeIdentity("/workspaces/timeout-test");
+      const execServer = makeFakeExecServer();
+
       await expect(
-        startRelayDaemon({
-          containerId,
-          containerPort: 38517,
-          nodePath: "/tmp/.trae-server/node",
-          dockerPath: "docker",
-          metaFileTimeoutMs: 200,
-        }),
-      ).rejects.toThrow("did not report a port");
+        start(execServer, identity, { timeoutMs: 200 }),
+      ).rejects.toThrow("did not write a port");
     }, 5000);
 
-    it("throws if spawn returns no PID", async () => {
-      mockSpawn.mockImplementation(
-        () =>
-          ({
-            pid: undefined,
-            unref: vi.fn(),
-            on: vi.fn(),
-          }) as any,
-      );
-
-      await expect(
-        startRelayDaemon({
-          containerId: "nopid-test",
-          containerPort: 38517,
-          nodePath: "/tmp/.trae-server/node",
-          dockerPath: "docker",
-        }),
-      ).rejects.toThrow("no PID");
-    });
-
-    it("writes a relay script with correct container info", async () => {
-      const containerId = "script-test";
-      const metaFile = path.join(relayBase(), `relay-${containerId}.meta.json`);
-
-      mockSpawn.mockImplementation(() => {
-        setTimeout(() => {
-          fs.writeFileSync(
-            metaFile,
-            JSON.stringify({ port: 11111, nodePath: process.execPath }),
-          );
-        }, 10);
-        return {
-          pid: 22222,
-          unref: vi.fn(),
-          on: vi.fn(),
-        } as any;
+    it("writes the bundled daemon and passes the config as argv", async () => {
+      const identity = makeIdentity("/workspaces/script-test");
+      const metaFile = stableMetaPath(identity, TEST_UID);
+      const execServer = makeFakeExecServer({
+        onSpawn: (_cmd, _args, files) => {
+          files.set(metaFile, JSON.stringify({ port: 22222, daemonHash }));
+        },
       });
 
-      await startRelayDaemon({
-        containerId,
+      await start(execServer, identity, { dockerPath: "/usr/bin/docker" });
+
+      expect(execServer.files.get(targetPath)).toBe(daemonSource);
+      const config = JSON.parse(execServer.spawnCalls[0].args[1] as string);
+      expect(config).toMatchObject({
+        containerId: "abc123",
         containerPort: 38517,
-        nodePath: "/tmp/.trae-server/node",
+        nodePath: "/tmp/.artizo-server/abc/node",
         dockerPath: "/usr/bin/docker",
+        port: 0,
+        hostNodePath: "/home/dev/.kiro-server/bin/abc/node",
       });
-
-      const scriptPath = path.join(relayBase(), "relay.mjs");
-      const script = fs.readFileSync(scriptPath, "utf-8");
-
-      // The script should embed the container ID, node path, docker path,
-      // and relay script (which connects to the container port).
-      expect(script).toContain(containerId);
-      expect(script).toContain("/tmp/.trae-server/node");
-      expect(script).toContain("/usr/bin/docker");
-      expect(script).toContain("38517"); // container port in the relay script
-      expect(script).toContain("IDLE_TIMEOUT_MS");
-      expect(script).toContain("MAX_FAILURES");
-      expect(script).toContain("artizo-remote-ssh-helper"); // process title
-      // The script must embed the host node path (process.execPath) so the
-      // apex-side heal can re-spawn using the same binary. The path is embedded
-      // via JSON.stringify, so on Windows it has escaped backslashes.
-      expect(script).toContain(JSON.stringify(process.execPath));
-      expect(script).toContain("META_FILE");
-      expect(script).toContain("HOST_NODE_PATH");
-      expect(script).not.toContain("PORT_FILE");
-      // The meta file records the container port and install path so the
-      // apex can heal the relay without the authority payload carrying them.
-      expect(script).toContain("const CONTAINER_PORT = 38517");
-      expect(script).toContain("containerPort: CONTAINER_PORT");
-      expect(script).toContain('const INSTALL_PATH = "/tmp/.trae-server"');
-      expect(script).toContain("installPath: INSTALL_PATH");
     });
 
-    it("cleans up stale PID/meta files before starting", async () => {
-      const containerId = "cleanup-test";
-      const pidFile = path.join(relayBase(), `relay-${containerId}.pid`);
-      const metaFile = path.join(relayBase(), `relay-${containerId}.meta.json`);
+    it("cleans up stale meta and pid files before starting", async () => {
+      const identity = makeIdentity("/workspaces/cleanup-test");
+      const metaFile = stableMetaPath(identity, TEST_UID);
+      const pidFile = stablePidPath(identity, TEST_UID);
+      let metaExistedAtSpawn = true;
+      let pidExistedAtSpawn = true;
+      const execServer = makeFakeExecServer({
+        onSpawn: (_cmd, _args, files) => {
+          metaExistedAtSpawn = files.has(metaFile);
+          pidExistedAtSpawn = files.has(pidFile);
+          files.set(metaFile, JSON.stringify({ port: 44444, daemonHash }));
+        },
+      });
+      execServer.files.set(metaFile, JSON.stringify({ nodePath: "/old/node" }));
+      execServer.files.set(pidFile, "999999996");
 
-      // Write stale files
-      fs.writeFileSync(pidFile, "999999996");
-      fs.writeFileSync(
+      const result = await start(execServer, identity);
+
+      // Dead relay: do not kill a potentially recycled PID, still remove stale files.
+      expect(execServer.killCalls).toEqual([]);
+      expect(metaExistedAtSpawn).toBe(false);
+      expect(pidExistedAtSpawn).toBe(false);
+      expect(result.port).toBe(44444);
+    });
+
+    it("surfaces launcher stderr when the relay exits non-zero", async () => {
+      const identity = makeIdentity("/workspaces/stderr-test");
+      const execServer = makeFakeExecServer({
+        spawnExitStatus: 1,
+        spawnStderr: "[relay] launcher spawn failed: EACCES\n",
+      });
+
+      await expect(start(execServer, identity)).rejects.toThrow(
+        /exited with status 1: \[relay\] launcher spawn failed: EACCES/,
+      );
+    });
+
+    it("reuses a live relay when the daemon hash and container match", async () => {
+      const identity = makeIdentity("/workspaces/live");
+      const metaFile = stableMetaPath(identity, TEST_UID);
+      const execServer = makeFakeExecServer({ live: true });
+      execServer.files.set(
         metaFile,
-        JSON.stringify({ port: 99999, nodePath: "/old/node" }),
+        JSON.stringify({
+          daemonHash,
+          port: 5555,
+          containerId: "abc123",
+          containerPort: 38517,
+        }),
       );
 
-      mockSpawn.mockImplementation(() => {
-        setTimeout(() => {
-          fs.writeFileSync(
-            metaFile,
-            JSON.stringify({ port: 33333, nodePath: process.execPath }),
-          );
-        }, 10);
-        return {
-          pid: 44444,
-          unref: vi.fn(),
-          on: vi.fn(),
-        } as any;
-      });
+      const result = await start(execServer, identity);
 
-      const result = await startRelayDaemon({
-        containerId,
-        containerPort: 38517,
-        nodePath: "/tmp/.trae-server/node",
-        dockerPath: "docker",
-      });
+      expect(execServer.spawnCalls).toHaveLength(0);
+      expect(result.port).toBe(5555);
+    });
 
-      // The stale meta file should have been deleted, and the new port
-      // (written by the mock) should be returned.
-      expect(result.relayPort).toBe(33333);
+    it("replaces a live relay left over from another container", async () => {
+      const identity = makeIdentity("/workspaces/rebuilt");
+      const metaFile = stableMetaPath(identity, TEST_UID);
+      const pidFile = stablePidPath(identity, TEST_UID);
+      const execServer = makeFakeExecServer({
+        live: true,
+        onSpawn: (_cmd, _args, files) => {
+          files.set(metaFile, JSON.stringify({ port: 7777, daemonHash }));
+        },
+      });
+      // Same daemon, still answering, but pointed at the previous container.
+      execServer.files.set(
+        metaFile,
+        JSON.stringify({
+          daemonHash,
+          port: 5555,
+          containerId: "older",
+          containerPort: 38517,
+        }),
+      );
+      execServer.files.set(pidFile, "999999996");
+
+      const result = await start(execServer, identity);
+
+      expect(execServer.killCalls).toEqual([["-TERM", "999999996"]]);
+      expect(execServer.spawnCalls).toHaveLength(1);
+      expect(result.port).toBe(7777);
+    });
+
+    it("replaces a live relay when the daemon hash differs", async () => {
+      const identity = makeIdentity("/workspaces/stale");
+      const metaFile = stableMetaPath(identity, TEST_UID);
+      const execServer = makeFakeExecServer({
+        live: true,
+        onSpawn: (_cmd, _args, files) => {
+          files.set(metaFile, JSON.stringify({ port: 6666, daemonHash }));
+        },
+      });
+      execServer.files.set(
+        metaFile,
+        JSON.stringify({ daemonHash: "old", port: 5555 }),
+      );
+
+      const result = await start(execServer, identity);
+
+      expect(execServer.spawnCalls).toHaveLength(1);
+      expect(result.port).toBe(6666);
+    });
+
+    it("throws when the ExecServer lacks fs or spawn", async () => {
+      const identity = makeIdentity("/workspaces/no-fs");
+      const execServer = { tcpConnect: vi.fn() } as unknown as ExecServer;
+
+      await expect(start(execServer, identity)).rejects.toThrow(
+        "missing fs or spawn",
+      );
+    });
+
+    it("uses per-user /tmp/artizo-<uid> paths", () => {
+      const identity = makeIdentity("/workspaces/uid-test");
+      expect(relayBaseDir(1000)).toBe("/tmp/artizo-1000");
+      expect(relayScriptPath(1000)).toBe("/tmp/artizo-1000/relay.cjs");
+      expect(stableMetaPath(identity, 1000)).toMatch(
+        /^\/tmp\/artizo-1000\/[a-f0-9]{16}\.meta\.json$/,
+      );
+      expect(stablePidPath(identity, 1000)).toMatch(
+        /^\/tmp\/artizo-1000\/[a-f0-9]{16}\.pid$/,
+      );
+    });
+
+    it("refuses to write or spawn when the remote relay dir fails ownership/mode check", async () => {
+      const identity = makeIdentity("/workspaces/bad-dir");
+      const execServer = makeFakeExecServer({ dirOk: false });
+
+      await expect(start(execServer, identity)).rejects.toThrow(/0700/);
+      expect(execServer.spawnCalls).toHaveLength(0);
+      expect(execServer.files.size).toBe(0);
+    });
+
+    it("readRelayMeta returns undefined when dir/file ownership or mode check fails", async () => {
+      const identity = makeIdentity("/workspaces/unowned-meta");
+      const metaFile = stableMetaPath(identity, TEST_UID);
+      const execServer = makeFakeExecServer({ metaOk: false });
+      execServer.files.set(metaFile, JSON.stringify({ port: 9999 }));
+
+      const meta = await readRelayMeta(execServer, metaFile);
+      expect(meta).toBeUndefined();
     });
   });
 });

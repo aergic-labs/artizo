@@ -24,7 +24,15 @@ vi.mock("vscode", () => {
         .mockReturnValue({ show: vi.fn(), dispose: vi.fn() }),
       withProgress: vi.fn(),
     },
-    workspace: { getConfiguration },
+    workspace: {
+      getConfiguration,
+      getRemoteExecServer: vi.fn().mockResolvedValue({
+        env: vi.fn().mockResolvedValue({
+          env: { HOME: "/home/dev" },
+          osPlatform: "linux",
+        }),
+      }),
+    },
     commands: {
       executeCommand: vi.fn(),
     },
@@ -35,7 +43,7 @@ vi.mock("vscode", () => {
     })),
     ProgressLocation: { Notification: 15 },
     // ExtensionKind.Workspace so detectTier reports LocalHost/workspace owner,
-    // taking the States 1-3 authority path (no relay daemon).
+    // taking the direct authority path (no relay daemon).
     ExtensionKind: { UI: 1, Workspace: 2 },
     env: { remoteAuthority: undefined, remoteName: undefined },
     Uri: {
@@ -103,14 +111,22 @@ vi.mock("../../src/devcontainer/readResolvedConfig", () => ({
   ) => rawConfig),
 }));
 
-// Mock containerProxy so the State 4 path doesn't spawn a real relay daemon.
-const { mockStartRelayDaemon, mockDecodeSshAuthority } = vi.hoisted(() => ({
+// Mock containerProxy so the devcontainer-over-SSH path doesn't spawn a real
+// relay daemon.
+const { mockStartRelayDaemon } = vi.hoisted(() => ({
   mockStartRelayDaemon: vi.fn(),
-  mockDecodeSshAuthority: vi.fn(),
 }));
 vi.mock("../../src/remote/containerProxy", () => ({
   startRelayDaemon: mockStartRelayDaemon,
-  decodeSshAuthority: mockDecodeSshAuthority,
+}));
+
+// Mock productInfo so the SSH host's node path is deterministic.
+vi.mock("../../src/remote/productInfo", () => ({
+  getProductInfo: vi.fn().mockResolvedValue({
+    commit: "abc",
+    serverDataFolderName: ".trae-server",
+    serverApplicationName: "trae-server",
+  }),
 }));
 
 import { launch } from "../../src/devcontainer/api";
@@ -189,6 +205,7 @@ function createMockGitConfigCopier(): IGitConfigCopier {
   return { copyGitConfig: vi.fn().mockResolvedValue(undefined) };
 }
 
+
 describe("reopenInContainer", () => {
   let deps: WorkflowDependencies;
   let ui: WorkflowUI;
@@ -197,7 +214,6 @@ describe("reopenInContainer", () => {
     // Don't call vi.clearAllMocks(); it breaks vi.mock factory exports
     // for dynamic imports.
     mockStartRelayDaemon.mockReset();
-    mockDecodeSshAuthority.mockReset();
     vi.stubGlobal(
       "setTimeout",
       vi.fn((fn: any) => {
@@ -224,6 +240,7 @@ describe("reopenInContainer", () => {
         installFromConfig: vi.fn().mockResolvedValue([]),
         installExtensions: vi.fn().mockResolvedValue([]),
       } as any,
+
     };
     ui = createMockUI();
   });
@@ -239,7 +256,7 @@ describe("reopenInContainer", () => {
     await reopenInContainer(deps, ui, { workspaceFolder: "/workspace", workspaceUri: vscode.Uri.file("/workspace") });
 
     expect(launch).toHaveBeenCalled();
-    expect(deps.serverManager.ensureInstalled).toHaveBeenCalledWith("abc123", "vscode");
+    expect(deps.serverManager.ensureInstalled).toHaveBeenCalledWith("abc123", "vscode", expect.any(Function));
     expect(deps.serverManager.start).toHaveBeenCalledWith("abc123", undefined, { image: "node:18" });
     expect(ui.openWindow).toHaveBeenCalled();
   });
@@ -360,11 +377,14 @@ describe("reopenInContainer", () => {
     const promptMock = vi.fn().mockResolvedValue(false);
     ui = createMockUI({ promptCreateConfig: promptMock });
 
-    await expect(
-      reopenInContainer(deps, ui, { workspaceFolder: "/workspace", workspaceUri: vscode.Uri.file("/workspace") }),
-    ).rejects.toThrow("No devcontainer.json. User cancelled");
+    await reopenInContainer(deps, ui, {
+      workspaceFolder: "/workspace",
+      workspaceUri: vscode.Uri.file("/workspace"),
+    });
 
     expect(promptMock).toHaveBeenCalled();
+    expect(ui.showError).not.toHaveBeenCalled();
+    expect(ui.openWindow).not.toHaveBeenCalled();
   });
 
   it("throws on config parse errors", async () => {
@@ -460,12 +480,11 @@ describe("reopenInContainer", () => {
     );
   });
 
-  it("State 4: starts relay daemon and encodes proxy payload in authority", async () => {
-    // Force the State 4 tier: workspace-side on an SSH remote.
+  it("Remote SSH: builds here, then opens a chained proxy-payload window", async () => {
     (vscode.env as any).remoteName = "ssh-remote";
-    initTier(vscode.ExtensionKind.Workspace);
+    (vscode.env as any).remoteAuthority = "ssh-remote+abc";
+    initTier(vscode.ExtensionKind.UI);
 
-    // Server returns a port + token + installPath (for nodePath).
     deps.serverManager = createMockServerManager({
       start: vi.fn().mockResolvedValue({
         commit: "abc",
@@ -475,79 +494,39 @@ describe("reopenInContainer", () => {
         connectionToken: "token-xyz",
       }),
     });
-    mockDecodeSshAuthority.mockReturnValue({
-      sshHost: "34.136.190.14",
-      sshUser: "dev",
-    });
-    mockStartRelayDaemon.mockResolvedValue({
-      relayPort: 9888,
-      pidFile: "/tmp/artizo-relay.pid",
-      pid: 12345,
-    });
+    mockStartRelayDaemon.mockResolvedValue({ port: 4444 });
 
     try {
-      await reopenInContainer(deps, ui, { workspaceFolder: "/workspace", workspaceUri: vscode.Uri.file("/workspace") });
-
-      // Relay daemon was started with container + port + node path.
-      expect(mockStartRelayDaemon).toHaveBeenCalledWith({
-        containerId: "abc123",
-        containerPort: 38517,
-        nodePath: "/tmp/.trae-server/node",
-        dockerPath: "docker",
+      await reopenInContainer(deps, ui, {
+        workspaceFolder: "/workspace",
+        workspaceUri: vscode.Uri.file("/workspace"),
       });
 
-      // openWindow was called with a proxy-payload authority.
+      // The build and server start happen in this window, before any window
+      // opens.
+      expect(launch).toHaveBeenCalled();
+      expect(deps.serverManager.start).toHaveBeenCalled();
+      expect(mockStartRelayDaemon).toHaveBeenCalled();
+
       expect(ui.openWindow).toHaveBeenCalledTimes(1);
       const url = (ui.openWindow as ReturnType<typeof vi.fn>).mock
         .calls[0][0] as string;
-      expect(url).toContain("artizo-container+");
-      // Decode the hex payload and confirm it carries proxy + SSH info.
-      const hex = url.split("artizo-container+")[1].split("/")[0];
+      const hex = url.split("artizo-container+")[1].split("@")[0];
       const json = JSON.parse(
         Buffer.from(hex, "hex").toString("utf-8"),
       ) as Record<string, unknown>;
-      expect(json.proxy).toBe(true);
-      expect(json.sshHost).toBe("34.136.190.14");
-      expect(json.sshUser).toBe("dev");
-      expect(json.workspacePath).toBe("/workspaces/test-project");
-      expect(json.hostWorkspacePath).toBe("/workspace");
-      expect(json.sshAuthority).toEqual(expect.stringContaining("ssh-remote+"));
-      // Volatile fields are discovered at resolve time, not encoded, so the
-      // workspace URI stays stable across reopens (issue #20).
-      expect(json.relayPort).toBeUndefined();
-      expect(json.connectionToken).toBeUndefined();
-      expect(json.containerId).toBeUndefined();
-      expect(json.containerPort).toBeUndefined();
-      expect(json.installPath).toBeUndefined();
-    } finally {
-      // Reset tier back to local for subsequent tests.
-      (vscode.env as any).remoteName = undefined;
-      initTier(vscode.ExtensionKind.Workspace);
-    }
-  });
-
-  it("State 4: throws when SSH authority can't be decoded", async () => {
-    (vscode.env as any).remoteName = "ssh-remote";
-    initTier(vscode.ExtensionKind.Workspace);
-
-    deps.serverManager = createMockServerManager({
-      start: vi.fn().mockResolvedValue({
-        commit: "abc",
-        arch: "x64",
-        installPath: "/tmp/.trae-server",
-        port: 38517,
-        connectionToken: "token-xyz",
-      }),
-    });
-    mockDecodeSshAuthority.mockReturnValue(undefined);
-
-    try {
-      await expect(
-        reopenInContainer(deps, ui, { workspaceFolder: "/workspace", workspaceUri: vscode.Uri.file("/workspace") }),
-      ).rejects.toThrow("could not decode SSH authority");
-      expect(mockStartRelayDaemon).not.toHaveBeenCalled();
+      // Stable fields only: the parent authority plus the two paths. Volatile
+      // fields would change the workspace ID on every reopen.
+      expect(json).toEqual({
+        v: 1,
+        via: "ssh-remote+abc",
+        hostWorkspacePath: "/workspace",
+        workspacePath: "/workspaces/test-project",
+      });
+      expect(url.endsWith("/workspaces/test-project")).toBe(true);
     } finally {
       (vscode.env as any).remoteName = undefined;
+      (vscode.env as any).remoteAuthority = undefined;
       initTier(vscode.ExtensionKind.Workspace);
     }
   });

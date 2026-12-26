@@ -56,24 +56,7 @@ before using Artizo:
 4. The first build downloads the REH server and provisions the
    container; subsequent reconnects are fast.
 
-## Configuration
-
-| Setting | Default | Description |
-|---------|---------|-------------|
-| `artizo.dockerPath` | `docker` | Path to the Docker executable. |
-| `artizo.wslcPath` | `wslc` | Path to the wslc (WSL Containers CLI) executable. Probed on Windows when **Use Wslc If Installed** is on. |
-| `artizo.useWslcIfInstalled` | `false` | On Windows, prefer wslc over Docker for devcontainer provisioning. wslc has no Compose runtime and cannot bind-mount WSL host paths; uncheck for those projects. |
-| `artizo.sshPath` | `""` | Path to the ssh executable used for remote SSH tunnels and side-load. When empty, Artizo uses the Windows OpenSSH client if present, otherwise ssh from PATH. |
-| `artizo.copyGitConfig` | `true` | Copy host `.gitconfig` into dev containers. |
-| `artizo.askpass` | `true` | Surface SSH password/passphrase prompts as VS Code input boxes. |
-| `artizo.askpassCacheTtl` | `8` | Hours that cached SSH passphrases survive. 0 = never expire. |
-| `artizo.askpassKeyRotationDays` | `7` | Days before the askpass cache master key rotates. 0 = never. |
-| `artizo.logLevel` | `info` | Output channel log level: `info`, `debug`, `trace`. |
-| `artizo.remote.ssh.mirrorExtensions` | `false` | Copy locally-installed extensions to the SSH remote host during setup. |
-| `artizo.dotfiles.repository` | `""` | Dotfiles repository URL to clone into containers. |
-| `artizo.dotfiles.installCommand` | `""` | Command to run after cloning dotfiles. |
-| `artizo.dotfiles.targetPath` | `~/dotfiles` | Target path for dotfiles inside the container. |
-| `artizo.serverDownload` | `{}` | Server download config. Use the wizard (**Artizo: Configure Server Download**) instead of editing directly. |
+{{section:configuration}}
 
 ## Custom download URL
 

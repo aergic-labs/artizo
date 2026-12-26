@@ -440,6 +440,7 @@ describe("serverManager", () => {
           [],
           expect.any(Buffer),
           undefined,
+          undefined,
         );
       });
 
@@ -481,6 +482,7 @@ describe("serverManager", () => {
           [{ path: ".aws/sso/cache/kiro-auth-token.json", content: '{"token":"mock"}' }],
           expect.any(Buffer),
           undefined,
+          undefined,
         );
       });
 
@@ -509,6 +511,7 @@ describe("serverManager", () => {
           expect.any(String),
           [],
           expect.any(Buffer),
+          undefined,
           undefined,
         );
       });

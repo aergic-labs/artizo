@@ -9,18 +9,11 @@
  * Authority format: `artizo-container+<hex-encoded-id>`
  * The hex encoding avoids issues with special characters in container IDs or paths.
  *
- * Chained authority (State 4 - devcontainer over SSH): an authority may
- * carry a parent remote after `@`, e.g.
- * `artizo-container+<hex>@ssh-remote+<hex>`. VS Code core resolves
- * chained authorities right-to-left, calling `resolveExecServer` on
- * every resolver in the chain except the last. MS's remote-ssh
- * implements `resolveExecServer`; third-party SSH extensions do not,
- * so a chained authority throws "Exec server was not available for
- * ssh-remote+<hex>" before our resolver is reached. `buildRemoteAuthority`
- * therefore emits a *bare* authority (no `@<parent>` suffix) so our
- * resolver is the only/last one and `resolve` is called directly.
- * `encodeChainedAuthority` is retained for future use with a forked
- * SSH extension that implements `resolveExecServer`.
+ * Chained authority (devcontainer over SSH): an authority may carry a parent
+ * remote after `@`, e.g. `artizo-container+<hex>@<parentAuthority>`. VS Code
+ * core resolves chained authorities right-to-left and passes the parent's
+ * ExecServer into the child's `resolve`, so the parent must implement
+ * `resolveExecServer`. zygos does; most other remote-ssh extensions do not.
  */
 
 /** Encode a container identifier into a remote authority string. */
@@ -71,7 +64,7 @@ export function decodeAuthority(authority: string): {
 }
 
 /**
- * Build a chained authority for State 4: a devcontainer over an SSH remote.
+ * Build a chained authority for a devcontainer over an SSH remote.
  *
  * Returns `artizo-container+<hex>@ssh-remote+<hex>` (or attached-container)
  * so a new window opened from the workspace-side extension on the SSH host
@@ -93,32 +86,8 @@ export function encodeChainedAuthority(
  * Build the authority for an `artizo-container` / `attached-container`
  * remote URI.
  *
- * Always emits a *bare* authority (`artizo-container+<hex>`, no
- * `@ssh-remote+<hex>` parent) even when running workspace-side on an
- * SSH host.
- *
- * Why not chain? VS Code core resolves chained authorities
- * right-to-left, calling `resolveExecServer` on every resolver in the
- * chain except the last. For `artizo-container+<hex>@ssh-remote+<hex>`
- * the `ssh-remote` resolver is not last, so core calls
- * `resolveExecServer` on the vendor's SSH extension. MS's remote-ssh
- * implements that method; third-party SSH extensions (Trae's
- * `cloudide-remote-ssh`, `jeanp413/open-remote-ssh`, Kiro's absent
- * one) do not, so core throws "Exec server was not available for
- * ssh-remote+<hex>" before our resolver is ever reached. We cannot
- * inject a stub because the call is routed to the SSH extension's
- * resolver, not ours.
- *
- * The bare authority makes our resolver the only (and therefore last)
- * authority in the chain, so core calls our `resolve` directly with
- * `execServer === undefined`. Our resolver then returns the
- * already-running server endpoint (`127.0.0.1:<port>`) and we drive
- * Docker ourselves - we don't need the exec server's `env()` /
- * `fsStat()` / `remoteExec` surface that MS uses for Docker plumbing.
- *
- * `encodeChainedAuthority` is retained for reference and future use
- * (e.g. if a forked SSH extension that implements `resolveExecServer`
- * is installed), but is not used by `buildRemoteAuthority`.
+ * Emits a bare authority (`artizo-container+<hex>`). The devcontainer-over-SSH
+ * path appends `@<parentAuthority>` itself; see `buildContainerAuthority`.
  */
 export function buildRemoteAuthority(scheme: string, id: string): string {
   return encodeAuthority(scheme, id);
@@ -139,17 +108,60 @@ export function normalizeFsPath(uri: { fsPath: string }): string {
  * Resolve the workspace folder path on the host machine.
  *
  * When inside a managed container, the authority encodes the original host
- * path - decode it. Otherwise returns the raw fsPath.
+ * path - decode it. Otherwise returns the host's own path:
  *
- * Do NOT normalize path separators here. The
- * `artizo.local_folder` / `devcontainer.local_folder` Docker labels are set
- * by us from the raw fsPath (backslashes on Windows). The resolver and
- * label filters must match that exact string. Normalizing to forward slashes
- * breaks the match and the new window fails to resolve with
- * "No dev container found for workspace".
+ * - **Remote windows** (`vscode-remote`): the host is the SSH machine, whose
+ *   paths are POSIX. `uri.fsPath` uses the apex's separators (backslashes on
+ *   Windows), which is wrong for that machine, so use `uri.path`.
+ * - **Local windows**: `uri.fsPath`, kept verbatim. The
+ *   `artizo.local_folder` / `devcontainer.local_folder` labels are written
+ *   from this value and the resolver matches them exactly, so normalizing a
+ *   local Windows path would break the match.
  */
 import * as vscode from "vscode";
 import { getLogger } from "./logger";
+/**
+ * Path of `uri` as the machine that owns it sees it.
+ *
+ * `uri.fsPath` uses the apex's separators, so on Windows a remote URI comes
+ * back as `\home\ubuntu\foo`. Anything that goes to the SSH host, to docker,
+ * or into a label must use this instead.
+ */
+export function hostPathOf(uri: {
+  scheme: string;
+  path: string;
+  fsPath: string;
+}): string {
+  return uri.scheme === "vscode-remote" ? uri.path : uri.fsPath;
+}
+
+/**
+ * Parent remote authority from a container payload, if it carries one.
+ *
+ * `via` is the current field. `sshAuthority` and the ssh endpoint fields are
+ * from older payloads; rebuild the authority from the endpoint when neither
+ * authority string is present.
+ */
+function payloadSshAuthority(
+  payload: Record<string, unknown>,
+): string | undefined {
+  if (typeof payload.via === "string" && payload.via) {
+    return payload.via;
+  }
+  if (typeof payload.sshAuthority === "string" && payload.sshAuthority) {
+    return payload.sshAuthority;
+  }
+  if (typeof payload.sshHost !== "string" || !payload.sshHost) {
+    return undefined;
+  }
+  const json = JSON.stringify({
+    hostName: payload.sshHost,
+    user: typeof payload.sshUser === "string" ? payload.sshUser : undefined,
+    port: typeof payload.sshPort === "number" ? payload.sshPort : 22,
+  });
+  return `ssh-remote+${Buffer.from(json, "utf-8").toString("hex")}`;
+}
+
 export function getHostWorkspaceFolder(): string | undefined {
   const folder = vscode.workspace.workspaceFolders?.[0]?.uri;
   if (!folder) {
@@ -163,34 +175,34 @@ export function getHostWorkspaceFolder(): string | undefined {
   ) {
     const decoded = decodeAuthority(folder.authority).id;
 
-    // State 4 proxy payload: the decoded id is a JSON object with
-    // `proxy: true`, not a filesystem path. "Reopen in Host" should reopen
-    // the SSH-remote workspace, so reconstruct the vscode-remote URI using
-    // the embedded sshAuthority + hostWorkspacePath.
+    // Devcontainer-over-SSH payload: the decoded id is a JSON object, not a
+    // filesystem path. "Reopen in Host" should reopen the SSH-remote
+    // workspace, so reconstruct the vscode-remote URI from the payload's
+    // parent authority + hostWorkspacePath.
     if (decoded.startsWith("{")) {
       try {
         const payload = JSON.parse(decoded) as Record<string, unknown>;
+        const parentAuthority = payloadSshAuthority(payload);
         if (
-          payload.proxy === true &&
-          typeof payload.sshAuthority === "string" &&
+          (payload.proxy === true || payload.v === 1) &&
+          parentAuthority &&
           typeof payload.hostWorkspacePath === "string" &&
-          payload.sshAuthority &&
           payload.hostWorkspacePath
         ) {
-          const hostPath = payload.hostWorkspacePath as string;
+          const hostPath = payload.hostWorkspacePath;
           const uriPath = hostPath.startsWith("/") ? hostPath : "/" + hostPath;
-          const uri = `vscode-remote://${payload.sshAuthority}${uriPath}`;
+          const uri = `vscode-remote://${parentAuthority}${uriPath}`;
           getLogger().info(
-            `getHostWorkspaceFolder: proxy payload -> reopening SSH remote "${uri}"`,
+            `getHostWorkspaceFolder: payload -> reopening SSH remote "${uri}"`,
           );
           return uri;
         }
         getLogger().info(
-          "getHostWorkspaceFolder: proxy payload missing sshAuthority/hostWorkspacePath",
+          "getHostWorkspaceFolder: payload missing parent authority or hostWorkspacePath",
         );
       } catch {
         getLogger().info(
-          "getHostWorkspaceFolder: proxy payload JSON parse failed",
+          "getHostWorkspaceFolder: payload JSON parse failed",
         );
       }
       return undefined;
@@ -206,6 +218,15 @@ export function getHostWorkspaceFolder(): string | undefined {
     }
 
     return decoded;
+  }
+
+  // A remote window's host is the remote machine: POSIX path from the URI,
+  // not fsPath (which would carry the apex's separators on Windows).
+  if (folder.scheme === "vscode-remote") {
+    getLogger().info(
+      `getHostWorkspaceFolder: remote path -> "${folder.path}"`,
+    );
+    return folder.path;
   }
 
   getLogger().info(`getHostWorkspaceFolder: fsPath -> "${folder.fsPath}"`);

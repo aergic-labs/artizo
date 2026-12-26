@@ -211,16 +211,23 @@ try {
     JSON.stringify(merged, null, 2) + "\n",
   );
 
-  // Clean up stale meta.json that may have been copied
-  const metaPath = path.join(stageDir, "dist", "meta.json");
-  if (fs.existsSync(metaPath)) fs.unlinkSync(metaPath);
-
-  // Also clean any source maps
-  for (const f of fs
-    .readdirSync(path.join(stageDir, "dist"))
-    .filter((f) => f.endsWith(".map"))) {
-    fs.unlinkSync(path.join(stageDir, "dist", f));
-  }
+  // dist/ is gitignored and not per-branch, so a build of a different branch
+  // can leave outputs here that do not belong in this package. Keep only the
+  // files this build produces.
+  const keepDist = new Set(["extension/extension.js", "relay-daemon.cjs"]);
+  const prune = (dir, prefix) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        prune(full, rel);
+        if (fs.readdirSync(full).length === 0) fs.rmdirSync(full);
+      } else if (!keepDist.has(rel)) {
+        fs.unlinkSync(full);
+      }
+    }
+  };
+  prune(path.join(stageDir, "dist"), "");
 
   // Package. Run the repo's own vsce: `npx vsce` from the staging dir
   // (outside the repo) has no node_modules to resolve and downloads a

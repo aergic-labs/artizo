@@ -46,7 +46,7 @@ export async function getAiAssist(): Promise<AiAssist> {
       const { BobAiAssist } = await import("./bob.js");
       _ai = new BobAiAssist();
     } else {
-      // VSCodium, Antigravity, Qoder, and unrecognized IDEs - generic
+      // VSCodium, Antigravity, Qoder, Cursor, and unrecognized IDEs - generic
       // assist probes for Cline/Roo Code/Zoo Code extensions at runtime.
       const { GenericAiAssist } = await import("./generic.js");
       _ai = new GenericAiAssist();

@@ -1,13 +1,12 @@
-import * as os from 'os';
-import * as path from 'path';
 import * as jsonc from 'jsonc-parser';
 
 import { runCommandNoPty, plainExec } from '../spec-common/commonUtils';
 import { requestResolveHeaders, requestResolveHeadersNoRedirects } from '../spec-utils/httpRequest';
 import { LogLevel } from '../spec-utils/log';
-import { isLocalFile, readLocalFile } from '../spec-utils/pfs';
+import { hostHomedir, hostIo } from '../spec-utils/fileOps';
+import { injectedHost } from '../spec-common/cliHost';
 import { CommonParams, OCICollectionRef, OCIRef } from './containerCollectionsOCI';
-import { OCIAuthDiagnostics } from '../spec-common/ociAuth';
+import { OCIAuthLookupBlockedReason } from '../spec-common/ociAuth';
 
 export type HEADERS = { 'authorization'?: string; 'user-agent'?: string; 'content-type'?: string; 'Accept'?: string; 'content-length'?: string };
 
@@ -126,17 +125,58 @@ export function isAllowedTokenServiceRealm(realm: string, registryUrl: string, c
 	}
 }
 
-function recordOCIAuthDiagnostic(params: CommonParams, key: keyof OCIAuthDiagnostics, message: string) {
+function recordOCIAuthDiagnostic(params: CommonParams, key: 'registryRedirectWouldPreventCredentialForwarding' | 'authServerRedirect', message: string) {
 	if (!params.ociAuthDiagnostics[key]) {
 		params.ociAuthDiagnostics[key] = true;
 		params.output.write(`[httpOci] OCI auth diagnostics: ${message}`, LogLevel.Info);
 	}
 }
 
+export function getAuthLookupBlockedReason(registryUrl: URL, realmUrl: URL): OCIAuthLookupBlockedReason {
+	if (realmUrl.protocol !== 'https:') {
+		return 'httpRealm';
+	}
+	const registryHostname = registryUrl.hostname.toLowerCase();
+	const realmHostname = realmUrl.hostname.toLowerCase();
+	if (realmHostname === registryHostname) {
+		return 'differentPort';
+	}
+	if (registryHostname.endsWith(`.${realmHostname}`)) {
+		return 'parentDomain';
+	}
+	return 'differentHost';
+}
+
+function addSortedUnique<T extends string>(values: T[], value: T) {
+	if (values.includes(value)) {
+		return false;
+	}
+	values.push(value);
+	values.sort();
+	return true;
+}
+
+function recordAuthLookupWouldBeBlocked(params: CommonParams, registryUrl: URL, realmUrl: URL) {
+	const diagnostics = params.ociAuthDiagnostics;
+	const kind = params.ociAuthLookupKind;
+	const reason = getAuthLookupBlockedReason(registryUrl, realmUrl);
+	diagnostics.authLookupWouldBeBlocked = true;
+	const newKind = addSortedUnique(diagnostics.authLookupBlockedKinds, kind);
+	const newReason = addSortedUnique(diagnostics.authLookupBlockedReasons, reason);
+	if (newKind || newReason) {
+		params.output.write(`[httpOci] OCI auth diagnostics: Authentication lookup for ${kind} from registry '${registryUrl.host}' to realm origin '${realmUrl.origin}' would be blocked by OCI auth hardening (${reason}).`, LogLevel.Info);
+	}
+}
+
 function withOCIAuthDiagnostics<T extends object>(params: CommonParams, result: T) {
+	const diagnostics = params.ociAuthDiagnostics;
 	return {
 		...result,
-		ociAuthDiagnostics: { ...params.ociAuthDiagnostics },
+		ociAuthDiagnostics: {
+			...diagnostics,
+			authLookupBlockedKinds: [...diagnostics.authLookupBlockedKinds],
+			authLookupBlockedReasons: [...diagnostics.authLookupBlockedReasons],
+		},
 	};
 }
 
@@ -237,7 +277,7 @@ export async function requestEnsureAuthenticated(params: CommonParams, httpOptio
 				const crossOriginAuthHosts = parseCrossOriginAuthHosts([...builtInCrossOriginAuthHosts, ...(params.allowedCrossOriginAuthHosts || [])]);
 				const authLookupWouldBeBlocked = !isAllowedTokenServiceRealmForPolicy(realmUrl, registryUrl, crossOriginAuthHosts);
 				if (authLookupWouldBeBlocked) {
-					recordOCIAuthDiagnostic(params, 'authLookupWouldBeBlocked', `Authentication lookup from registry '${registryUrl.host}' to realm origin '${realmUrl.origin}' would be blocked by OCI auth hardening.`);
+					recordAuthLookupWouldBeBlocked(params, registryUrl, realmUrl);
 					if (params.ociAuthHardening) {
 						delete cachedAuthHeader[ociRef.registry];
 						const allowHint = realmUrl.protocol === 'https:'
@@ -343,13 +383,15 @@ async function getCredential(params: CommonParams, ociRef: OCIRef | OCICollectio
 }
 
 async function existsInPath(filename: string): Promise<boolean> {
-	if (!process.env.PATH) {
+	const host = injectedHost();
+	const envPath = (host?.env ?? process.env).PATH;
+	if (!envPath) {
 		return false;
 	}
-	const paths = process.env.PATH.split(':');
-	for (const path of paths) {
-		const fullPath = `${path}/${filename}`;
-		if (await isLocalFile(fullPath)) {
+	const io = hostIo();
+	for (const dir of envPath.split(io.path.delimiter)) {
+		const fullPath = io.path.join(dir, filename);
+		if (await io.isFile(fullPath)) {
 			return true;
 		}
 	}
@@ -366,10 +408,11 @@ async function getCredentialFromDockerConfigOrCredentialHelper(params: CommonPar
 		if (customDockerConfigPath) {
 			output.write(`[httpOci] Environment DOCKER_CONFIG is set to '${customDockerConfigPath}'`, LogLevel.Trace);
 		}
-		const dockerConfigRootDir = customDockerConfigPath || path.join(os.homedir(), '.docker');
-		const dockerConfigFilePath = path.join(dockerConfigRootDir, 'config.json');
-		if (await isLocalFile(dockerConfigFilePath)) {
-			const dockerConfig: DockerConfigFile = jsonc.parse((await readLocalFile(dockerConfigFilePath)).toString());
+		const io = hostIo();
+		const dockerConfigRootDir = customDockerConfigPath || io.path.join(await hostHomedir(), '.docker');
+		const dockerConfigFilePath = io.path.join(dockerConfigRootDir, 'config.json');
+		if (await io.isFile(dockerConfigFilePath)) {
+			const dockerConfig: DockerConfigFile = jsonc.parse((await io.readFile(dockerConfigFilePath)).toString());
 
 			configContainsAuth = Object.keys(dockerConfig.credHelpers || {}).length > 0 || !!dockerConfig.credsStore || Object.keys(dockerConfig.auths || {}).length > 0;
 			// https://docs.docker.com/engine/reference/commandline/login/#credential-helpers
@@ -447,7 +490,7 @@ async function getCredentialFromHelper(params: CommonParams, registry: string, c
 	let helperOutput: Buffer;
 	try {
 		const { stdout } = await runCommandNoPty({
-			exec: plainExec(undefined),
+			exec: injectedHost()?.exec ?? plainExec(undefined),
 			cmd: 'docker-credential-' + credHelperName,
 			args: ['get'],
 			stdin: Buffer.from(registry, 'utf-8'),

@@ -6,14 +6,11 @@
 import * as jsonc from 'jsonc-parser';
 import * as path from 'path';
 import * as URL from 'url';
-import * as tar from 'tar';
 import * as crypto from 'crypto';
 import * as semver from 'semver';
-import * as os from 'os';
-import * as fs from 'fs';
 
 import { DevContainerConfig, DevContainerFeature, VSCodeCustomizations } from './configuration';
-import { mkdirpLocal, readLocalFile, rmLocal, writeLocalFile, cpDirectoryLocal, isLocalFile } from '../spec-utils/pfs';
+import { FileOps, OpsHost, fileOps } from '../spec-utils/fileOps';
 import { Log, LogLevel, nullLog } from '../spec-utils/log';
 import { request } from '../spec-utils/httpRequest';
 import { fetchOCIFeature, tryGetOCIFeatureSet, fetchOCIFeatureManifestIfExistsFromUserIdentifier } from './containerFeaturesOCI';
@@ -199,6 +196,9 @@ export interface ContainerFeatureInternalParams {
 	allowedCrossOriginAuthHosts?: string[];
 	ociAuthHardening?: boolean;
 	ociAuthDiagnostics: OCIAuthDiagnostics;
+	ociAuthLookupKind: 'feature';
+	/** Target host for feature staging and the lockfile. Absent = local. */
+	cliHost?: OpsHost;
 }
 
 // TODO: Move to node layer.
@@ -386,15 +386,6 @@ const allowedFeatureIdRegex = new RegExp('^[a-zA-Z0-9_-]*$');
 // }
 //
 
-const cleanupIterationFetchAndMerge = async (tempTarballPath: string, output: Log) => {
-	// Non-fatal, will just get overwritten if we don't do the cleaned up.
-	try {
-		await rmLocal(tempTarballPath, { force: true });
-	} catch (e) {
-		output.write(`Didn't remove temporary tarball from disk with caught exception: ${e?.Message} `, LogLevel.Trace);
-	}
-};
-
 function getRequestHeaders(params: { env: NodeJS.ProcessEnv; output: Log }, sourceInformation: SourceInformation) {
 	const { env, output } = params;
 	let headers: { 'user-agent': string; 'Authorization'?: string; 'Accept'?: string } = {
@@ -477,6 +468,7 @@ function updateFromOldProperties<T extends { features: (Feature & { extensions?:
 // as well as downloading and merging in remote feature definitions.
 export async function generateFeaturesConfig(params: ContainerFeatureInternalParams, dstFolder: string, config: DevContainerConfig, additionalFeatures: Record<string, string | boolean | Record<string, string | boolean>>) {
 	const { output } = params;
+	const ops = fileOps(params.cliHost);
 
 	const workspaceRoot = params.cwd;
 	output.write(`workspace root: ${workspaceRoot}`, LogLevel.Trace);
@@ -489,9 +481,9 @@ export async function generateFeaturesConfig(params: ContainerFeatureInternalPar
 	let configPath = config.configFilePath && uriToFsPath(config.configFilePath, params.platform);
 	output.write(`configPath: ${configPath}`, LogLevel.Trace);
 
-	const ociCacheDir = await prepareOCICache(dstFolder);
+	const ociCacheDir = await prepareOCICache(dstFolder, ops);
 
-	const { lockfile } = params.noLockfile ? { lockfile: undefined } : await readLockfile(config);
+	const { lockfile } = params.noLockfile ? { lockfile: undefined } : await readLockfile(config, params.cliHost);
 
 	const processFeature = async (_userFeature: DevContainerFeature) => {
 		return await processFeatureIdentifier(params, configPath, workspaceRoot, _userFeature, lockfile);
@@ -511,7 +503,7 @@ export async function generateFeaturesConfig(params: ContainerFeatureInternalPar
 
 	// Fetch features, stage into the appropriate build folder, and read the feature's devcontainer-feature.json
 	output.write('--- Fetching User Features ----', LogLevel.Trace);
-	await fetchFeatures(params, featuresConfig, dstFolder, ociCacheDir, lockfile);
+	await fetchFeatures(params, featuresConfig, dstFolder, ociCacheDir, lockfile, ops);
 
 	await logFeatureAdvisories(params, featuresConfig);
 	if (!params.noLockfile) {
@@ -526,7 +518,7 @@ export async function loadVersionInfo(params: ContainerFeatureInternalParams, co
 		return { features: {} };
 	}
 
-	const { lockfile } = await readLockfile(config);
+	const { lockfile } = await readLockfile(config, params.cliHost);
 
 	const resolved: Record<string, any> = {};
 
@@ -588,14 +580,14 @@ async function findOCIFeatureMetadata(params: ContainerFeatureInternalParams, ma
 		return undefined;
 	}
 
-	const tmp = path.join(os.tmpdir(), crypto.randomUUID());
+	const tmp = ops.path.join(await ops.tmpdir(), crypto.randomUUID());
 	const f = await fetchOCIFeature(params, featureSet, tmp, tmp, DEVCONTAINER_FEATURE_FILE_NAME);
 	return f.metadata as Feature | undefined;
 }
 
-async function prepareOCICache(dstFolder: string) {
-	const ociCacheDir = path.join(dstFolder, 'ociCache');
-	await mkdirpLocal(ociCacheDir);
+async function prepareOCICache(dstFolder: string, ops: FileOps) {
+	const ociCacheDir = ops.path.join(dstFolder, 'ociCache');
+	await ops.mkdirp(ociCacheDir);
 
 	return ociCacheDir;
 }
@@ -775,6 +767,7 @@ export function getBackwardCompatibleFeatureId(output: Log, id: string) {
 // Strictly processes the user provided feature identifier to determine sourceInformation type.
 // Returns a featureSet per feature.
 export async function processFeatureIdentifier(params: CommonParams, configPath: string | undefined, _workspaceRoot: string, userFeature: DevContainerFeature, lockfile?: Lockfile, skipFeatureAutoMapping?: boolean): Promise<FeatureSet | undefined> {
+	const fops = fileOps(params.cliHost);
 	const { output } = params;
 
 	output.write(`* Processing feature: ${userFeature.userFeatureId}`);
@@ -834,10 +827,10 @@ export async function processFeatureIdentifier(params: CommonParams, configPath:
 	if (type === 'file-path') {
 		output.write(`Local disk feature.`);
 
-		const id = path.basename(userFeature.userFeatureId);
+		const id = fops.path.basename(userFeature.userFeatureId);
 
 		// Fail on Absolute paths.
-		if (path.isAbsolute(userFeature.userFeatureId)) {
+		if (fops.path.isAbsolute(userFeature.userFeatureId)) {
 			output.write('An Absolute path to a local feature is not allowed.', LogLevel.Error);
 			return undefined;
 		}
@@ -847,12 +840,12 @@ export async function processFeatureIdentifier(params: CommonParams, configPath:
 			output.write('A local feature requires a configuration path.', LogLevel.Error);
 			return undefined;
 		}
-		const featureFolderPath = path.join(path.dirname(configPath), userFeature.userFeatureId);
+		const featureFolderPath = fops.path.join(fops.path.dirname(configPath), userFeature.userFeatureId);
 
 		// Ensure we aren't escaping .devcontainer folder
-		const parent = path.join(_workspaceRoot, '.devcontainer');
+		const parent = fops.path.join(_workspaceRoot, '.devcontainer');
 		const child = featureFolderPath;
-		const relative = path.relative(parent, child);
+		const relative = fops.path.relative(parent, child);
 		output.write(`${parent} -> ${child}:   Relative Distance = '${relative}'`, LogLevel.Trace);
 		if (relative.indexOf('..') !== -1) {
 			output.write(`Local file path parse error. Resolved path must be a child of the .devcontainer/ folder.  Parsed: ${featureFolderPath}`, LogLevel.Error);
@@ -961,7 +954,7 @@ export async function processFeatureIdentifier(params: CommonParams, configPath:
 	// throw new Error(`Unsupported feature source type: ${type}`);
 }
 
-async function fetchFeatures(params: ContainerFeatureInternalParams, featuresConfig: FeaturesConfig, dstFolder: string, ociCacheDir: string, lockfile: Lockfile | undefined) {
+async function fetchFeatures(params: ContainerFeatureInternalParams, featuresConfig: FeaturesConfig, dstFolder: string, ociCacheDir: string, lockfile: Lockfile | undefined, ops: FileOps) {
 	const featureSets = featuresConfig.featureSets;
 	for (let idx = 0; idx < featureSets.length; idx++) { // Index represents the previously computed installation order.
 		const featureSet = featureSets[idx];
@@ -975,7 +968,7 @@ async function fetchFeatures(params: ContainerFeatureInternalParams, featuresCon
 			const feature = featureSet.features[0];
 			const consecutiveId = `${feature.id}_${idx}`;
 			// Calculate some predictable caching paths.
-			const featCachePath = path.join(dstFolder, consecutiveId);
+			const featCachePath = ops.path.join(dstFolder, consecutiveId);
 			const sourceInfoType = featureSet.sourceInformation?.type;
 
 			feature.cachePath = featCachePath;
@@ -991,14 +984,14 @@ async function fetchFeatures(params: ContainerFeatureInternalParams, featuresCon
 
 			if (sourceInfoType === 'oci') {
 				output.write(`Fetching from OCI`, LogLevel.Trace);
-				await mkdirpLocal(featCachePath);
+				await ops.mkdirp(featCachePath);
 				const res = await fetchOCIFeature(params, featureSet, ociCacheDir, featCachePath);
 				if (!res) {
 					const err = `Could not download OCI feature: ${featureSet.sourceInformation.featureRef.id}`;
 					throw new Error(err);
 				}
 
-				if (!(await applyFeatureConfigToFeature(output, featureSet, feature, featCachePath, featureSet.sourceInformation.manifestDigest))) {
+				if (!(await applyFeatureConfigToFeature(output, featureSet, feature, featCachePath, featureSet.sourceInformation.manifestDigest, ops))) {
 					const err = `Failed to parse feature '${featureDebugId}'. Please check your devcontainer.json 'features' attribute.`;
 					throw new Error(err);
 				}
@@ -1009,11 +1002,11 @@ async function fetchFeatures(params: ContainerFeatureInternalParams, featuresCon
 
 			if (sourceInfoType === 'file-path') {
 				output.write(`Detected local file path`, LogLevel.Trace);
-				await mkdirpLocal(featCachePath);
+				await ops.mkdirp(featCachePath);
 				const executionPath = featureSet.sourceInformation.resolvedFilePath;
-				await cpDirectoryLocal(executionPath, featCachePath);
+				await ops.cpDirectory(executionPath, featCachePath);
 
-				if (!(await applyFeatureConfigToFeature(output, featureSet, feature, featCachePath, undefined))) {
+				if (!(await applyFeatureConfigToFeature(output, featureSet, feature, featCachePath, undefined, ops))) {
 					const err = `Failed to parse feature '${featureDebugId}'. Please check your devcontainer.json 'features' attribute.`;
 					throw new Error(err);
 				}
@@ -1061,7 +1054,7 @@ async function fetchFeatures(params: ContainerFeatureInternalParams, featuresCon
 
 				if (res) {
 					output.write(`Succeeded fetching ${uri}`, LogLevel.Trace);
-					if (!(await applyFeatureConfigToFeature(output, featureSet, feature, featCachePath, res.computedDigest))) {
+					if (!(await applyFeatureConfigToFeature(output, featureSet, feature, featCachePath, res.computedDigest, ops))) {
 						const err = `Failed to parse feature '${featureDebugId}'. Please check your devcontainer.json 'features' attribute.`;
 						throw new Error(err);
 					}
@@ -1081,9 +1074,9 @@ async function fetchFeatures(params: ContainerFeatureInternalParams, featuresCon
 	}
 }
 
-export async function fetchContentsAtTarballUri(params: { output: Log; env: NodeJS.ProcessEnv }, tarballUri: string, expectedDigest: string | undefined, featCachePath: string, headers: { 'user-agent': string; 'Authorization'?: string; 'Accept'?: string } | undefined, dstFolder: string, metadataFile?: string): Promise<{ computedDigest: string; metadata: {} | undefined } | undefined> {
+export async function fetchContentsAtTarballUri(params: { output: Log; env: NodeJS.ProcessEnv; cliHost?: OpsHost }, tarballUri: string, expectedDigest: string | undefined, featCachePath: string, headers: { 'user-agent': string; 'Authorization'?: string; 'Accept'?: string } | undefined, dstFolder: string, metadataFile?: string): Promise<{ computedDigest: string; metadata: {} | undefined } | undefined> {
 	const { output } = params;
-	const tempTarballPath = path.join(dstFolder, 'temp.tgz');
+	const ops = fileOps(params.cliHost);
 	try {
 		const options = {
 			type: 'GET',
@@ -1105,54 +1098,36 @@ export async function fetchContentsAtTarballUri(params: { output: Log; env: Node
 			throw new Error(`Digest did not match for ${tarballUri}.`);
 		}
 
-		// Filter what gets emitted from the tar.extract().
-		const filter = (file: string, _: fs.Stats | tar.ReadEntry) => {
-			// Don't include .dotfiles or the archive itself.
+		// Filter out the v1 archive and dotfiles.
+		const filter = (file: string) => {
 			if (file.startsWith('./.') || file === `./${V1_ASSET_NAME}` || file === './.') {
 				return false;
 			}
 			return true;
 		};
 
-		output.write(`Preparing to unarchive received tgz from ${tempTarballPath} -> ${featCachePath}.`, LogLevel.Trace);
+		output.write(`Preparing to unarchive received tgz into ${featCachePath}.`, LogLevel.Trace);
 		// Create the directory to cache this feature-set in.
-		await mkdirpLocal(featCachePath);
-		await writeLocalFile(tempTarballPath, tarball);
-		await tar.x(
-			{
-				file: tempTarballPath,
-				cwd: featCachePath,
-				filter
-			}
-		);
+		await ops.mkdirp(featCachePath);
+		await ops.extractTarball(tarball, featCachePath, filter);
 
 		// No 'metadataFile' to look for.
 		if (!metadataFile) {
-		await cleanupIterationFetchAndMerge(tempTarballPath, output);
 			return { computedDigest, metadata: undefined };
 		}
 
 		// Attempt to extract 'metadataFile'
-		await tar.x(
-			{
-				file: tempTarballPath,
-				cwd: featCachePath,
-				filter: (path, _) => {
-					return path === `./${metadataFile}`;
-				}
-			});
-		const pathToMetadataFile = path.join(featCachePath, metadataFile);
+		await ops.extractTarball(tarball, featCachePath, (entryPath) => entryPath === `./${metadataFile}`);
+		const pathToMetadataFile = ops.path.join(featCachePath, metadataFile);
 		let metadata = undefined;
-		if (await isLocalFile(pathToMetadataFile)) {
+		if (await ops.isFile(pathToMetadataFile)) {
 			output.write(`Found metadata file '${metadataFile}' in tgz`, LogLevel.Trace);
-			metadata = jsonc.parse((await readLocalFile(pathToMetadataFile)).toString());
+			metadata = jsonc.parse((await ops.readFile(pathToMetadataFile)).toString());
 		}
 
-		await cleanupIterationFetchAndMerge(tempTarballPath, output);
 		return { computedDigest, metadata };
 	} catch (e) {
 		output.write(`Caught failure when fetching from URI '${tarballUri}': ${e}`, LogLevel.Trace);
-		await cleanupIterationFetchAndMerge(tempTarballPath, output);
 		return undefined;
 	}
 }
@@ -1162,19 +1137,19 @@ export async function fetchContentsAtTarballUri(params: { output: Log; env: Node
 // 		Implements the latest ('internalVersion' = '2') parsing logic, 
 // 		Falls back to earlier implementation(s) if requirements not present.
 // 		Returns a boolean indicating whether the feature was successfully parsed.
-async function applyFeatureConfigToFeature(output: Log, featureSet: FeatureSet, feature: Feature, featCachePath: string, computedDigest: string | undefined): Promise<boolean> {
-	const innerJsonPath = path.join(featCachePath, DEVCONTAINER_FEATURE_FILE_NAME);
+async function applyFeatureConfigToFeature(output: Log, featureSet: FeatureSet, feature: Feature, featCachePath: string, computedDigest: string | undefined, ops: FileOps): Promise<boolean> {
+	const innerJsonPath = ops.path.join(featCachePath, DEVCONTAINER_FEATURE_FILE_NAME);
 
-	if (!(await isLocalFile(innerJsonPath))) {
+	if (!(await ops.isFile(innerJsonPath))) {
 		output.write(`Feature ${feature.id} is not a 'v2' feature. Attempting fallback to 'v1' implementation.`, LogLevel.Trace);
 		output.write(`For v2, expected devcontainer-feature.json at ${innerJsonPath}`, LogLevel.Trace);
-		return await parseDevContainerFeature_v1Impl(output, featureSet, feature, featCachePath);
+		return await parseDevContainerFeature_v1Impl(output, featureSet, feature, featCachePath, ops);
 	}
 
 	featureSet.internalVersion = '2';
 	featureSet.computedDigest = computedDigest;
 	feature.cachePath = featCachePath;
-	const jsonString: Buffer = await readLocalFile(innerJsonPath);
+	const jsonString: Buffer = await ops.readFile(innerJsonPath);
 	const featureJson = jsonc.parse(jsonString.toString());
 
 
@@ -1188,17 +1163,17 @@ async function applyFeatureConfigToFeature(output: Log, featureSet: FeatureSet, 
 	return true;
 }
 
-async function parseDevContainerFeature_v1Impl(output: Log, featureSet: FeatureSet, feature: Feature, featCachePath: string): Promise<boolean> {
+async function parseDevContainerFeature_v1Impl(output: Log, featureSet: FeatureSet, feature: Feature, featCachePath: string, ops: FileOps): Promise<boolean> {
 
-	const pathToV1DevContainerFeatureJson = path.join(featCachePath, V1_DEVCONTAINER_FEATURES_FILE_NAME);
+	const pathToV1DevContainerFeatureJson = ops.path.join(featCachePath, V1_DEVCONTAINER_FEATURES_FILE_NAME);
 
-	if (!(await isLocalFile(pathToV1DevContainerFeatureJson))) {
+	if (!(await ops.isFile(pathToV1DevContainerFeatureJson))) {
 		output.write(`Failed to find ${V1_DEVCONTAINER_FEATURES_FILE_NAME} metadata file (v1)`, LogLevel.Error);
 		return false;
 	}
 	featureSet.internalVersion = '1';
 	feature.cachePath = featCachePath;
-	const jsonString: Buffer = await readLocalFile(pathToV1DevContainerFeatureJson);
+	const jsonString: Buffer = await ops.readFile(pathToV1DevContainerFeatureJson);
 	const featureJson: FeatureSet = jsonc.parse(jsonString.toString());
 
 	const seekedFeature = featureJson?.features.find(f => f.id === feature.id);

@@ -10,11 +10,12 @@
 
 import * as vscode from "vscode";
 import * as fs from "node:fs";
-import * as os from "node:os";
+
 import * as path from "node:path";
 import { getLogger, initLogger, LogLevel } from "./utils/logger";
 import { BRAND } from "./utils/constants";
 import { Host } from "./host/host";
+import { cacheDir } from "./common/appDirs";
 import {
   ensureResolversAvailable,
   readSettings,
@@ -25,28 +26,32 @@ import {
   autoDetectDevcontainer,
 } from "./host/services";
 import { registerCoreCommands, type CommandContext } from "./host/commands";
-import { bootstrapRemoteSideLoad } from "./remote/sideload";
-import { clearAllCached, initCache, disposeCache } from "./ssh/askpassCache";
-import { disposeSocketDir } from "./common/temp";
-import { cacheDir } from "./common/appDirs";
 import { initVscodiumFeed } from "./remote/vscodiumFeed";
 import { initVscodiumBundledVersion } from "./platform/vscodiumBundledVersion";
 import { configureDownloadCache, maybePruneCache } from "./remote/download";
+import { setActiveExecServer, setExecServerUnavailable, getActiveExecServer } from "./remote/execServerCache";
+import { wrapExecServer } from "./remote/execServerErrors";
+import { setExecWrapperExtensionPath } from "./remote/execWrapperClient";
+import { retireLegacySideload } from "./remote/legacySideload";
+import type { ExecServer } from "./remote/execServerBridge";
 import { registerServerDownloadPanel } from "./webviews/serverDownloadPanel";
 import { FORK_TEMPLATES } from "./platform/forkTemplates";
 
 import type { LogOutputTerminal } from "./workflows/logOutputTerminal";
 import {
+  getTier,
   initTier,
   isDevContainerTier,
   isInDevContainerWindow,
   isAttachedContainerWindow,
+  isSshClassAuthority,
   ExecutionTier,
   canDriveDocker,
   type DetectedTier,
 } from "./host/state";
 import {
   configureRuntimeKind,
+  getDockerPath,
   resolveRuntime,
 } from "./docker/execPolicy";
 
@@ -88,20 +93,20 @@ export async function activate(
     }),
   );
 
-  // Cached SSH passwords/passphrases survive restarts; drop them on demand.
-  context.subscriptions.push(
-    vscode.commands.registerCommand("artizo.clearAskpassCache", async () => {
-      await clearAllCached();
-      getLogger().info("[askpass] cached SSH passwords and passphrases cleared");
-      void vscode.window.showInformationMessage(
-        "Artizo: cached SSH passwords and passphrases cleared.",
-      );
-    }),
-  );
-
   getLogger().info(`${BRAND} activating...`);
   getLogger().info(`Extension path: ${context.extensionPath}`);
   getLogger().info(`Log file: ${path.join(context.logPath, "artizo.log")}`);
+
+  // Retire a legacy sideloaded copy on the SSH host. Best effort: it needs the
+  // extensions dir cached by the sideload that installed the copy.
+  void retireLegacySideload(context).catch((err: unknown) => {
+    getLogger().warn(
+      `legacy sideload cleanup failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  });
+
+  // Locate the remote exec wrapper (tools/exec-wrapper) when a workflow needs it.
+  setExecWrapperExtensionPath(context.extensionPath);
 
   // Initialize the VSCodium release feed used by the code-oss fork
   // (nearest-version lookup for VSCodium REH tarballs). The bundled
@@ -180,76 +185,14 @@ export async function activate(
     return;
   }
 
-  // Bootstrap branch: UI-side on the apex in an SSH-remote window. The
-  // vendor SSH extension didn't install us onto the remote, so we
-  // side-load ourselves there (tar stream via ssh + extensions.json
-  // mutation + reloadWindow). After reload, we activate workspace-side
-  // on the SSH host with `owner === "workspace"` and skip this branch.
-  // See plans/remaining-work.md (State 4 side-load).
-  if (detected.tier === ExecutionTier.RemoteSSH && detected.owner === "none") {
-    const status = vscode.window.createStatusBarItem(
-      vscode.StatusBarAlignment.Right,
-      0,
-    );
-    status.text = "$(loading~spin) Artizo: setting up on remote host...";
-    status.tooltip =
-      "Artizo is installing itself onto the SSH remote host. " +
-      "The window will reload when done.";
-    status.show();
-    context.subscriptions.push(status);
-
-    // Focus our own log so the user sees the bootstrap progress instead of
-    // whatever channel was last active (zygos's, usually).
-    getLogger().show();
-    getLogger().info(
-      "Artizo is bootstrapping onto the SSH remote host. The window will reload when done.",
-    );
-
-    const progress = vscode.window.withProgress(
-      {
-        location: vscode.ProgressLocation.Notification,
-        title: "Artizo: setting up on remote host",
-        cancellable: false,
-      },
-      (p) =>
-        bootstrapRemoteSideLoad(context, detected, status, p).catch(async (err) => {
-          const msg = err instanceof Error ? err.message : String(err);
-          try {
-            getLogger().error(
-              `Remote side-load failed: ${msg}`,
-              err instanceof Error ? err : new Error(msg),
-            );
-          } catch {
-            // Logger is initialized; this only fails if activate threw
-            // before initLogger, which can't happen now.
-          }
-          // Also write to the diag log so we see the failure even when the
-          // logger isn't up yet.
-          try {
-            fs.appendFileSync(
-              path.join(os.tmpdir(), "artizo-sideload.log"),
-              `[${new Date().toISOString()}] CATCH in activate: ${msg}\n`,
-            );
-          } catch {
-            // Ignore
-          }
-          status.text = "$(error) Artizo: setup failed - see log";
-          status.tooltip = msg;
-          const action = await vscode.window.showErrorMessage(
-            "Artizo remote setup failed. Check the log for details.",
-            "Retry",
-          );
-          if (action === "Retry") {
-            await vscode.commands.executeCommand(
-              "workbench.action.reloadWindow",
-            );
-          }
-          throw err;
-        }),
-    );
-    context.subscriptions.push({ dispose: () => void progress });
-    return;
-  }
+  // `env.remoteAuthority` is empty until a workspace folder is open in a
+  // window with no remote extension host. Retry once the folder arrives so
+  // the ExecServer still gets cached.
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      if (!getActiveExecServer()) void cacheExecServer(getTier());
+    }),
+  );
 
   // 1. Set context key for package.json when clauses (host vs managed).
   // Deferred to activateInternal after reading productInfo.
@@ -280,6 +223,91 @@ export async function activate(
   }
 }
 
+/**
+ * Platform of the machine that runs Docker. The apex for local windows; the
+ * SSH host for SSH-class tiers (Linux-class, so wslc never applies there).
+ */
+function dockerHostPlatform(detected: DetectedTier): NodeJS.Platform {
+  return detected.tier === ExecutionTier.RemoteSSH ||
+    detected.tier === ExecutionTier.RemoteSSHDevContainer
+    ? "linux"
+    : process.platform;
+}
+
+/**
+ * Cache the remote ExecServer for UI-side SSH-class windows so Docker ops run
+ * on the SSH host. For a chained container window, resolve the parent SSH
+ * authority. No-op for local windows.
+ */
+export async function cacheExecServer(detected: DetectedTier): Promise<void> {
+  const isSshTier =
+    detected.tier === ExecutionTier.RemoteSSH ||
+    detected.tier === ExecutionTier.RemoteSSHDevContainer;
+  if (!isSshTier) return;
+
+  let authority = detected.remoteAuthority;
+  if (!authority) {
+    setExecServerUnavailable(
+      "Artizo cannot reach Docker on the SSH host: no remote authority is available yet.",
+    );
+    return;
+  }
+  // Only chained devcontainer authorities (`<scheme>+<hex>@<parent>`) carry a
+  // parent after `@`; plain SSH authorities like `ssh-remote+user@host` must
+  // stay verbatim.
+  if (detected.tier === ExecutionTier.RemoteSSHDevContainer) {
+    const at = authority.indexOf("@");
+    if (at !== -1) authority = authority.substring(at + 1);
+  }
+  // The tier already says this is an SSH-class window. Accept any parent
+  // scheme the resolver can resolve (`ssh-remote`, `zygos-remote`, fork
+  // variants), and reject a bare devcontainer authority (legacy payload
+  // with no `@` parent).
+  if (!isSshClassAuthority(authority)) {
+    setExecServerUnavailable(
+      "Artizo cannot reach Docker on the SSH host: this container window has no parent SSH authority. Reopen the folder over SSH and try again.",
+    );
+    return;
+  }
+
+  const scheme = authority.substring(0, authority.indexOf("+"));
+  const unavailable = (detail: string): void => {
+    const reason = `Artizo cannot reach Docker on the SSH host: the '${scheme}' SSH extension ${detail}. Install the Zygos Remote SSH extension instead.`;
+    setExecServerUnavailable(reason);
+    getLogger().warn(`[execServer] ${reason}`);
+  };
+
+  let get: ((a: string) => Promise<ExecServer | undefined>) | undefined;
+  try {
+    get = (
+      vscode.workspace as unknown as {
+        getRemoteExecServer?: (a: string) => Promise<ExecServer | undefined>;
+      }
+    ).getRemoteExecServer;
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    unavailable(`could not be queried (${msg})`);
+    return;
+  }
+  if (typeof get !== "function") {
+    unavailable("does not expose remote exec servers");
+    return;
+  }
+  try {
+    const execServer = await get.call(vscode.workspace, authority);
+    setActiveExecServer(execServer ? wrapExecServer(execServer) : undefined);
+    if (execServer) {
+      setExecServerUnavailable(undefined);
+      getLogger().info(`[execServer] cached for ${authority}: yes`);
+    } else {
+      unavailable("does not support remote execution");
+    }
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    unavailable(`failed to provide a remote exec server (${msg})`);
+  }
+}
+
 async function activateInternal(
   context: vscode.ExtensionContext,
   buildLogPty: LogOutputTerminal,
@@ -289,19 +317,19 @@ async function activateInternal(
   // 2. Read settings, resolve the Docker runtime (docker or wslc), create Host.
   const rawSettings = readSettings();
   const runtime = await resolveRuntime({
-    platform: process.platform,
+    platform: dockerHostPlatform(detected),
     dockerPath: rawSettings.dockerPath,
     wslcPath: rawSettings.wslcPath,
     useWslc: rawSettings.useWslcIfInstalled,
   });
   configureRuntimeKind(runtime.kind);
   getLogger().info(
-    `[activate] runtime=${runtime.kind} path=${runtime.path}`,
+    `[activate] runtime=${runtime.kind} path=${getDockerPath()}`,
   );
   // Opted in but wslc didn't win on Windows: wslc not installed / not on PATH.
   if (
     rawSettings.useWslcIfInstalled &&
-    process.platform === "win32" &&
+    dockerHostPlatform(detected) === "win32" &&
     runtime.kind === "docker"
   ) {
     void vscode.window
@@ -329,14 +357,14 @@ async function activateInternal(
       void (async () => {
         const s = readSettings();
         const r = await resolveRuntime({
-          platform: process.platform,
+          platform: dockerHostPlatform(detected),
           dockerPath: s.dockerPath,
           wslcPath: s.wslcPath,
           useWslc: s.useWslcIfInstalled,
         });
         configureRuntimeKind(r.kind);
         getLogger().info(
-          `[config] runtime=${r.kind} path=${r.path}`,
+          `[config] runtime=${r.kind} path=${getDockerPath()}`,
         );
       })();
     }),
@@ -349,33 +377,15 @@ async function activateInternal(
   // 3. Read product.json for commit and platform info (used by ServerManager)
   const productInfo = await loadProductInfo();
 
-  // Initialize the persistent askpass cache before any resolve attempt.
-  // Only on the UI-side (apex) - the workspace-side host doesn't run askpass
-  // and doesn't download REH tarballs.
+  // Initialize on-disk caches. UI-side only: the workspace-side host doesn't
+  // download REH tarballs.
   if (detected.extensionKind !== vscode.ExtensionKind.Workspace) {
     const storageDir = context.globalStorageUri.fsPath;
     try {
       fs.mkdirSync(storageDir, { recursive: true });
-      const ttlHours = vscode.workspace
-        .getConfiguration("artizo")
-        .get<number>("askpassCacheTtl", 8);
-      const rotationDays = vscode.workspace
-        .getConfiguration("artizo")
-        .get<number>("askpassKeyRotationDays", 7);
-      getLogger().info(
-        `[activate] askpass cache TTL: ${ttlHours}h, key rotation: ${rotationDays}d`,
-      );
-      await initCache(
-        context.secrets,
-        path.join(storageDir, "askpass.db"),
-        getLogger(),
-        "artizo.askpass.masterkey",
-        ttlHours,
-        rotationDays,
-      );
     } catch (err) {
       getLogger().warn(
-        `[activate] askpass cache init failed: ${err instanceof Error ? err.message : String(err)}`,
+        `[activate] storage dir init failed: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
 
@@ -420,15 +430,12 @@ async function activateInternal(
     isAttachedContainerWindow(),
   );
 
-  // artizo.onRemote: true when this extension host is the workspace side
-  // on an SSH-class remote (post-side-load, or a future auto-install).
-  // Drives activity-bar visibility in package.json so the sidebar only
-  // appears on the remote where it belongs, not on the UI-side Windows
-  // host during the pre-reload bootstrap window.
+  // artizo.onRemote: true when this extension host is attached to an
+  // SSH-class remote (the SSH window or a container window chained to it).
+  // Drives activity-bar visibility in package.json.
   const onRemote =
-    detected.extensionKind === vscode.ExtensionKind.Workspace &&
-    (detected.tier === ExecutionTier.RemoteSSH ||
-      detected.tier === ExecutionTier.RemoteSSHDevContainer);
+    detected.tier === ExecutionTier.RemoteSSH ||
+    detected.tier === ExecutionTier.RemoteSSHDevContainer;
   vscode.commands.executeCommand("setContext", "artizo.onRemote", onRemote);
 
   // 4. Ensure resolvers available (may prompt restart)
@@ -438,6 +445,9 @@ async function activateInternal(
 
   // 5. Register authority resolver early (before any async work)
   const resolver = registerResolverEarly(context);
+
+  // 6. Cache the remote ExecServer after resolvers API is verified available.
+  await cacheExecServer(detected);
 
   // 6. Create services with Host
   const services = createServices(
@@ -488,12 +498,4 @@ export async function deactivate(): Promise<void> {
   } catch {
     // Logger may not be initialized if activation failed
   }
-  // Clear cached SSH passwords/passphrases and close the askpass db.
-  try {
-    await clearAllCached();
-    await disposeCache();
-  } catch {
-    // ignore
-  }
-  disposeSocketDir();
 }

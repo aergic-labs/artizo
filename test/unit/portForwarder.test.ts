@@ -31,6 +31,9 @@ import { PortForwarder, type ForwardedPort } from '../../src/ports/portForwarder
 const mockSpawn = vi.mocked(spawn);
 const mockCreateServer = vi.mocked(createServer);
 
+/** Let the async connection handler attach listeners before assertions. */
+const flush = () => new Promise((r) => setImmediate(r));
+
 /** Creates a mock net.Server. */
 function createMockServer(): {
   server: Server;
@@ -196,6 +199,41 @@ describe('PortForwarder', () => {
       );
     });
 
+    it('records the container host for a "host:port" target', async () => {
+      const forwarded = await forwarder.forwardPort(
+        5432,
+        5432,
+        undefined,
+        'config',
+        'db'
+      );
+
+      expect(forwarded.containerHost).toBe('db');
+      expect(forwarder.getForwardedPorts()).toEqual([
+        expect.objectContaining({ containerPort: 5432, containerHost: 'db' }),
+      ]);
+    });
+
+    it('allows the same port on different container hosts', async () => {
+      await forwarder.forwardPort(5432, 5432, undefined, 'config', 'db');
+      await forwarder.forwardPort(5432, 5432, undefined, 'config', 'cache');
+
+      expect(forwarder.getForwardedPorts()).toHaveLength(2);
+      await expect(
+        forwarder.forwardPort(5432, 5432, undefined, 'config', 'db')
+      ).rejects.toThrow('db:5432 is already forwarded');
+    });
+
+    it('treats localhost as the same target as a bare port', async () => {
+      await forwarder.forwardPort(1234);
+
+      await expect(
+        forwarder.forwardPort(1234, 1234, undefined, 'config', 'localhost')
+      ).rejects.toThrow('Port 1234 is already forwarded');
+      expect(forwarder.getForwardedPorts()).toHaveLength(1);
+      expect(forwarder.getForwardedPorts()[0].containerHost).toBeUndefined();
+    });
+
     it('throws if forwarder is disposed', async () => {
       forwarder.dispose();
 
@@ -226,7 +264,7 @@ describe('PortForwarder', () => {
       // Reset for the next forwardPort call.
       const mockServer2 = createMockServer();
       mockCreateServer.mockImplementation(() => mockServer2.server);
-      (mockServer2.server.listen as any).mockImplementation((_p, _h, cb) => { setImmediate(cb); return mockServer2.server; });
+      (mockServer2.server.listen as any).mockImplementation((_p: number, _h: string, cb: () => void) => { setImmediate(cb); return mockServer2.server; });
 
       const userPort = await forwarder.forwardPort(4000, 4000, undefined, 'user');
       expect(userPort.source).toBe('user');
@@ -270,6 +308,7 @@ describe('PortForwarder', () => {
 
       const socket = createMockSocket();
       mockServer.connectionHandler!(socket);
+      await flush();
 
       expect(mockSpawn).toHaveBeenCalledWith(
         '/usr/local/bin/docker',
@@ -356,6 +395,7 @@ describe('PortForwarder', () => {
 
       const socket = createMockSocket();
       mockServer.connectionHandler!(socket);
+      await flush();
 
       // Now unforward - should kill the relay process
       await forwarder.unforwardPort(3000);
@@ -403,10 +443,30 @@ describe('PortForwarder', () => {
 
       const socket = createMockSocket();
       mockServer.connectionHandler!(socket);
+      await flush();
 
       expect(mockSpawn).toHaveBeenCalledWith(
         'docker',
         expect.arrayContaining(['exec', '-i', 'test-container', 'node', '-e', expect.stringContaining('createConnection(3000')]),
+        { stdio: ['pipe', 'pipe', 'pipe'] }
+      );
+    });
+
+    it('connects the relay to the container-side host', async () => {
+      await forwarder.forwardPort(5432, 5432, undefined, 'config', 'db');
+
+      const mockChild = createMockChildProcess();
+      mockSpawn.mockReturnValue(mockChild.process);
+
+      const socket = createMockSocket();
+      mockServer.connectionHandler!(socket);
+      await flush();
+
+      expect(mockSpawn).toHaveBeenCalledWith(
+        'docker',
+        expect.arrayContaining([
+          expect.stringContaining('createConnection(5432,"db"'),
+        ]),
         { stdio: ['pipe', 'pipe', 'pipe'] }
       );
     });
@@ -419,6 +479,7 @@ describe('PortForwarder', () => {
 
       const socket = createMockSocket();
       mockServer.connectionHandler!(socket);
+      await flush();
 
       expect(socket.pipe).toHaveBeenCalledWith(mockChild.stdin);
     });
@@ -431,6 +492,7 @@ describe('PortForwarder', () => {
 
       const socket = createMockSocket();
       mockServer.connectionHandler!(socket);
+      await flush();
 
       expect(mockChild.stdout.pipe).toHaveBeenCalledWith(socket);
     });
@@ -443,6 +505,7 @@ describe('PortForwarder', () => {
 
       const socket = createMockSocket();
       mockServer.connectionHandler!(socket);
+      await flush();
 
       // Simulate socket close
       (socket as any).emit('close');
@@ -458,6 +521,7 @@ describe('PortForwarder', () => {
 
       const socket = createMockSocket();
       mockServer.connectionHandler!(socket);
+      await flush();
 
       // Simulate process exit
       mockChild.emitter.emit('exit', 0, null);
@@ -473,6 +537,7 @@ describe('PortForwarder', () => {
 
       const socket = createMockSocket();
       mockServer.connectionHandler!(socket);
+      await flush();
 
       // Simulate socket error
       (socket as any).emit('error', new Error('ECONNRESET'));
@@ -488,6 +553,7 @@ describe('PortForwarder', () => {
 
       const socket = createMockSocket();
       mockServer.connectionHandler!(socket);
+      await flush();
 
       // Simulate process error
       mockChild.emitter.emit('error', new Error('spawn failed'));
@@ -506,6 +572,7 @@ describe('PortForwarder', () => {
 
       const socket = createMockSocket();
       mockServer.connectionHandler!(socket);
+      await flush();
 
       forwarder.dispose();
 

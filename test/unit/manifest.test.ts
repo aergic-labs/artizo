@@ -34,8 +34,8 @@ const pkg = JSON.parse(
 const props = pkg.contributes?.configuration?.properties ?? {};
 
 const APPLICATION_SCOPED = [
-  "artizo.sshPath",
   "artizo.dockerPath",
+  "artizo.dockerRemotePath",
   "artizo.wslcPath",
   "artizo.useWslcIfInstalled",
   "artizo.dotfiles.repository",
@@ -47,18 +47,15 @@ const APPLICATION_SCOPED = [
 
 const RESTRICTED = [
   "artizo.dockerPath",
+  "artizo.dockerRemotePath",
   "artizo.wslcPath",
   "artizo.useWslcIfInstalled",
-  "artizo.sshPath",
+  "artizo.useLegacyBuilder",
   "artizo.dotfiles.repository",
   "artizo.dotfiles.installCommand",
   "artizo.dotfiles.targetPath",
   "artizo.copyGitConfig",
   "artizo.fileLog",
-  "artizo.askpass",
-  "artizo.askpassCacheTtl",
-  "artizo.askpassKeyRotationDays",
-  "artizo.remote.ssh.mirrorExtensions",
 ];
 
 describe("manifest scopes", () => {
@@ -74,13 +71,6 @@ describe("auth file forwarding", () => {
   it("defaults to on (opt-out)", () => {
     const def = (props["artizo.forwardAuthToken"] as { default?: unknown })?.default;
     expect(def).toBe(true);
-  });
-});
-
-describe("commands", () => {
-  it("contributes the askpass cache clear command", () => {
-    const commands = (pkg.contributes?.commands ?? []).map((c) => c.command);
-    expect(commands).toContain("artizo.clearAskpassCache");
   });
 });
 

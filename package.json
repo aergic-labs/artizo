@@ -28,18 +28,15 @@
       "description": "Container provisioning, credential forwarding, and dotfiles run commands derived from workspace and user configuration. Settings that feed executables or clone/run scripts are restricted until you trust the workspace.",
       "restrictedConfigurations": [
         "artizo.dockerPath",
+        "artizo.dockerRemotePath",
         "artizo.wslcPath",
         "artizo.useWslcIfInstalled",
-        "artizo.sshPath",
+        "artizo.useLegacyBuilder",
         "artizo.dotfiles.repository",
         "artizo.dotfiles.installCommand",
         "artizo.dotfiles.targetPath",
         "artizo.copyGitConfig",
-        "artizo.fileLog",
-        "artizo.askpass",
-        "artizo.askpassCacheTtl",
-        "artizo.askpassKeyRotationDays",
-        "artizo.remote.ssh.mirrorExtensions"
+        "artizo.fileLog"
       ]
     },
     "virtualWorkspaces": {
@@ -47,7 +44,6 @@
     }
   },
   "extensionKind": [
-    "workspace",
     "ui"
   ],
   "enabledApiProposals": [
@@ -258,11 +254,6 @@
         "title": "Artizo: Remove Volume",
         "category": "Dev Containers (Artizo)",
         "icon": "$(trash)"
-      },
-      {
-        "command": "artizo.clearAskpassCache",
-        "title": "Clear Cached SSH Passwords and Passphrases",
-        "category": "Dev Containers (Artizo)"
       }
     ],
     "views": {
@@ -488,6 +479,12 @@
           "description": "Path to the Docker executable. Used unless wslc wins the runtime gate (Windows + artizo.useWslcIfInstalled + wslc present).",
           "scope": "application"
         },
+        "artizo.dockerRemotePath": {
+          "type": "string",
+          "default": "docker",
+          "description": "Path to the Docker executable on the remote SSH host. Used when Artizo drives Docker on the remote through the ExecServer. Defaults to `docker`.",
+          "scope": "application"
+        },
         "artizo.wslcPath": {
           "type": "string",
           "default": "wslc",
@@ -500,28 +497,10 @@
           "description": "Opt-in: prefer wslc over Docker for devcontainer provisioning on Windows. wslc has no Compose runtime and cannot bind-mount WSL host paths (e.g. docker-in-docker); uncheck for those projects.",
           "scope": "application"
         },
-        "artizo.sshPath": {
-          "type": "string",
-          "default": "",
-          "description": "Path to the ssh executable used for remote SSH tunnels and side-load. When empty, Artizo uses the Windows OpenSSH client if present, otherwise ssh from PATH.",
-          "scope": "application"
-        },
-        "artizo.askpass": {
+        "artizo.useLegacyBuilder": {
           "type": "boolean",
-          "default": true,
-          "description": "Surface SSH password and passphrase prompts as VS Code input boxes. When disabled, SSH runs with BatchMode=yes and fails fast instead of prompting - use this if you rely only on key-based auth."
-        },
-        "artizo.askpassCacheTtl": {
-          "type": "integer",
-          "default": 8,
-          "minimum": 0,
-          "description": "Hours that cached SSH passphrases/passwords survive. 0 = never expire. On activate, if the cache file is older than this, it is wiped. Default 8 (one work session)."
-        },
-        "artizo.askpassKeyRotationDays": {
-          "type": "integer",
-          "default": 7,
-          "minimum": 0,
-          "description": "Days before the askpass cache master key rotates. On rotation, the cache is cleared and the user is re-prompted on next use. 0 = never rotate. Default 7."
+          "default": false,
+          "description": "Build devcontainers with the legacy Docker builder instead of BuildKit. Slower, and BuildKit build contexts are not used."
         },
         "artizo.logLevel": {
           "type": "string",
@@ -542,11 +521,6 @@
           "type": "boolean",
           "default": false,
           "description": "Append logs to one file in the platform state directory (for example ~/.local/state/artizo/artizo.log on Linux) so logs survive an SSH window close and appear in one tailable file across windows."
-        },
-        "artizo.remote.ssh.mirrorExtensions": {
-          "type": "boolean",
-          "default": false,
-          "description": "Copy locally-installed extensions to the SSH remote host during setup. Opt in by enabling this setting."
         },
         "artizo.forwardAuthToken": {
           "type": "boolean",

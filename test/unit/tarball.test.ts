@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { gzipSync } from "node:zlib";
 import {
   checkTarEntryName,
@@ -69,48 +69,48 @@ describe("validateServerTarball", () => {
     { name: "artizo-reh-linux-x64/node", content: "binary" },
   ];
 
-  it("accepts a plain server tarball", () => {
-    expect(() => validateServerTarball(makeTarGz(good))).not.toThrow();
+  it("accepts a plain server tarball", async () => {
+    await expect(validateServerTarball(makeTarGz(good))).resolves.toBeUndefined();
   });
 
-  it("accepts a ./ rooted tarball", () => {
+  it("accepts a ./ rooted tarball", async () => {
     const gz = makeTarGz([
       { name: "./", type: "5" },
       { name: "./node", content: "binary" },
       { name: "./out/server-main.js", content: "srv" },
     ]);
-    expect(() => validateServerTarball(gz)).not.toThrow();
+    await expect(validateServerTarball(gz)).resolves.toBeUndefined();
   });
 
-  it("rejects a symlink entry", () => {
+  it("rejects a symlink entry", async () => {
     const gz = makeTarGz([
       ...good,
       { name: "artizo-reh-linux-x64/link", type: "2" },
     ]);
-    expect(() => validateServerTarball(gz)).toThrow(/is a link/);
+    await expect(validateServerTarball(gz)).rejects.toThrow(/is a link/);
   });
 
-  it("rejects a hardlink entry", () => {
+  it("rejects a hardlink entry", async () => {
     const gz = makeTarGz([
       ...good,
       { name: "artizo-reh-linux-x64/hard", type: "1" },
     ]);
-    expect(() => validateServerTarball(gz)).toThrow(/is a link/);
+    await expect(validateServerTarball(gz)).rejects.toThrow(/is a link/);
   });
 
-  it("rejects a name that climbs out after the strip", () => {
+  it("rejects a name that climbs out after the strip", async () => {
     const gz = makeTarGz([
       { name: "top/../../escape.txt", content: "pwn" },
     ]);
-    expect(() => validateServerTarball(gz)).toThrow(/escapes/);
+    await expect(validateServerTarball(gz)).rejects.toThrow(/escapes/);
   });
 
-  it("rejects an absolute entry name", () => {
+  it("rejects an absolute entry name", async () => {
     const gz = makeTarGz([{ name: "/etc/evil", content: "pwn" }]);
-    expect(() => validateServerTarball(gz)).toThrow(/absolute/);
+    await expect(validateServerTarball(gz)).rejects.toThrow(/absolute/);
   });
 
-  it("rejects a GNU long name that climbs out", () => {
+  it("rejects a GNU long name that climbs out", async () => {
     const gz = makeTarGz([
       {
         name: "././@LongLink",
@@ -119,10 +119,10 @@ describe("validateServerTarball", () => {
       },
       { name: "truncated", content: "pwn" },
     ]);
-    expect(() => validateServerTarball(gz)).toThrow(/escapes/);
+    await expect(validateServerTarball(gz)).rejects.toThrow(/escapes/);
   });
 
-  it("rejects a PAX path override that climbs out", () => {
+  it("rejects a PAX path override that climbs out", async () => {
     const gz = makeTarGz([
       {
         name: "PaxHeader/x",
@@ -131,13 +131,28 @@ describe("validateServerTarball", () => {
       },
       { name: "ignored", content: "pwn" },
     ]);
-    expect(() => validateServerTarball(gz)).toThrow(/escapes/);
+    await expect(validateServerTarball(gz)).rejects.toThrow(/escapes/);
   });
 
-  it("rejects data that is not gzip", () => {
-    expect(() => validateServerTarball(Buffer.from("not gzip"))).toThrow(
-      /not valid gzip/,
-    );
+  it("rejects data that is not gzip", async () => {
+    await expect(
+      validateServerTarball(Buffer.from("not gzip")),
+    ).rejects.toThrow(/not valid gzip/);
+  });
+
+  it("yields to the event loop while scanning a large tarball", async () => {
+    // ~16MB of tar: big enough to need several WALK_SLICE yields.
+    const entries: Entry[] = Array.from({ length: 4000 }, (_, i) => ({
+      name: `top/f${i}`,
+      content: "x".repeat(4096),
+    }));
+    const spy = vi.spyOn(global, "setImmediate");
+    try {
+      await validateServerTarball(makeTarGz(entries));
+      expect(spy).toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 

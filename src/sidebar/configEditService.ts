@@ -22,6 +22,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { printParseErrorCode } from "jsonc-parser";
 import { getLogger } from "../utils/logger";
+import { getActiveExecServer } from "../remote/execServerCache";
 import type { HostMessage, MountEntry, ConfigParseError } from "./messages";
 import {
   extractToggles,
@@ -31,6 +32,7 @@ import {
   optionPaths,
 } from "./configToggles";
 import { isAiAvailable } from "./aiAvailability";
+import { normalizeContainerHost } from "../ports/portTarget";
 import { normalizeFsPath } from "../utils/uriUtils";
 import { isInDevContainerWindow } from "../host/state";
 import type { Host } from "../host/host";
@@ -205,7 +207,7 @@ export class ConfigEditService {
     const configUri = await this.getConfigPath();
     if (!configUri) return;
     const active = vscode.window.activeTextEditor;
-    if (active && active.document.uri.fsPath === configUri.fsPath) return;
+    if (active && active.document.uri.toString() === configUri.toString()) return;
     try {
       const doc = await vscode.workspace.openTextDocument(configUri);
       await vscode.window.showTextDocument(doc, {
@@ -225,7 +227,7 @@ export class ConfigEditService {
       return undefined;
     }
     for (const doc of vscode.workspace.textDocuments) {
-      if (doc.uri.fsPath === configUri.fsPath && !doc.isClosed) {
+      if (doc.uri.toString() === configUri.toString() && !doc.isClosed) {
         return doc;
       }
     }
@@ -356,15 +358,31 @@ export class ConfigEditService {
     enabled: boolean,
     mountPath?: string,
   ): Promise<void> {
-    // Compute host home path for mountHome feature
-    let homePath = os.homedir();
-    const isWin = os.platform() === "win32";
-    if (isWin) {
-      homePath = homePath.replace(/\\/g, "/");
-      homePath = homePath.replace(/,/g, "\\,");
-      homePath = homePath.replace(/ /g, "\\ ");
-    } else {
-      homePath = homePath.replace(/,/g, "\\,");
+    // Compute the host home path only for the mountHome feature. In an SSH
+    // window the "host" is the SSH host, so use its HOME and POSIX escaping;
+    // refusing to fall back to the local apex home avoids mounting the wrong dir.
+    let homePath = "";
+    if (feature === "mountHome") {
+      const execServer = getActiveExecServer();
+      if (execServer) {
+        const remoteEnv = execServer.env ? await execServer.env() : undefined;
+        if (!remoteEnv?.env.HOME) {
+          vscode.window.showErrorMessage(
+            "Could not determine remote HOME directory on the SSH host.",
+          );
+          return;
+        }
+        homePath = remoteEnv.env.HOME.replace(/,/g, "\\,");
+      } else {
+        homePath = os.homedir();
+        if (os.platform() === "win32") {
+          homePath = homePath.replace(/\\/g, "/");
+          homePath = homePath.replace(/,/g, "\\,");
+          homePath = homePath.replace(/ /g, "\\ ");
+        } else {
+          homePath = homePath.replace(/,/g, "\\,");
+        }
+      }
     }
 
     getLogger().debug(
@@ -453,22 +471,60 @@ export class ConfigEditService {
     this.loadConfig();
   }
 
-  async addPort(port: number, label: string): Promise<void> {
+  async addPort(port: number, label: string, host?: string): Promise<void> {
     const ports =
       (await this.getConfigValue<unknown[]>("forwardPorts".split("."))) || [];
-    await this.patchConfig(
-      ["forwardPorts"],
-      [...ports, label ? { port, label } : port],
-    );
+    // Spec: forwardPorts holds numbers and "host:port" strings. A label
+    // there is invalid and rejected at launch, so it goes in portsAttributes.
+    // A loopback alias is written as the bare port it is equivalent to.
+    const normalizedHost = normalizeContainerHost(host);
+    const entry = normalizedHost ? `${normalizedHost}:${port}` : port;
+    await this.patchConfig(["forwardPorts"], [...ports, entry]);
+    if (!label) return;
+    const attributes =
+      (await this.getConfigValue<Record<string, unknown>>([
+        "portsAttributes",
+      ])) || {};
+    const existing = attributes[String(port)];
+    const attr =
+      existing && typeof existing === "object"
+        ? (existing as Record<string, unknown>)
+        : {};
+    await this.patchConfig(["portsAttributes"], {
+      ...attributes,
+      [String(port)]: { ...attr, label },
+    });
   }
 
   async removePort(index: number): Promise<void> {
     const ports =
       (await this.getConfigValue<unknown[]>("forwardPorts".split("."))) || [];
+    const removed = ports[index];
     await this.patchConfig(
       ["forwardPorts"],
       ports.filter((_, i) => i !== index),
     );
+
+    // Drop the label we wrote for this port in portsAttributes. Other
+    // attributes on the same port (protocol, onAutoForward) are the user's
+    // and stay; the whole entry goes only when the label was all it had.
+    const port = portOfEntry(removed);
+    if (port === undefined) return;
+    const attributes =
+      (await this.getConfigValue<Record<string, unknown>>(["portsAttributes"])) ||
+      {};
+    const entry = attributes[String(port)];
+    if (!entry || typeof entry !== "object") return;
+    const attr = { ...(entry as Record<string, unknown>) };
+    if (!("label" in attr)) return;
+    delete attr.label;
+    const next = { ...attributes };
+    if (Object.keys(attr).length === 0) {
+      delete next[String(port)];
+    } else {
+      next[String(port)] = attr;
+    }
+    await this.patchConfig(["portsAttributes"], next);
   }
 
   async addExtension(extensionId: string): Promise<void> {
@@ -564,15 +620,16 @@ export class ConfigEditService {
     const configPath = configUri.fsPath;
 
     // Save backup: devcontainer.json.bak1, .bak2, ...
+    // Use the config URI's scheme so this stays on the remote in an SSH window.
     let bakPath: string;
+    let bakUri: vscode.Uri;
     let n = 1;
     for (;;) {
       bakPath = configPath + ".bak" + n;
+      bakUri = configUri.with({ path: configUri.path + ".bak" + n });
       n++;
       try {
-        await vscode.workspace.fs.stat(
-          vscode.Uri.from({ scheme: "file", path: bakPath }),
-        );
+        await vscode.workspace.fs.stat(bakUri);
       } catch {
         break;
       }
@@ -585,15 +642,11 @@ export class ConfigEditService {
     const doc = await this.getEditorDoc();
     const content = doc
       ? doc.getText()
-      : new TextDecoder().decode(
-          await vscode.workspace.fs.readFile(
-            vscode.Uri.from({ scheme: "file", path: configPath }),
-          ),
-        );
+      : new TextDecoder().decode(await vscode.workspace.fs.readFile(configUri));
 
     // Always save backup before attempting repair
     await vscode.workspace.fs.writeFile(
-      vscode.Uri.from({ scheme: "file", path: bakPath }),
+      bakUri,
       Buffer.from(content, "utf-8"),
     );
     getLogger().info(`repairConfig: saved backup to ${path.basename(bakPath)}`);
@@ -621,7 +674,7 @@ export class ConfigEditService {
         }
       } else {
         await vscode.workspace.fs.writeFile(
-          vscode.Uri.from({ scheme: "file", path: configPath }),
+          configUri,
           Buffer.from(repaired, "utf-8"),
         );
       }
@@ -639,9 +692,7 @@ export class ConfigEditService {
         )
         .then((choice) => {
           if (choice === "Open Backup") {
-            vscode.window.showTextDocument(
-              vscode.Uri.from({ scheme: "file", path: bakPath }),
-            );
+            vscode.window.showTextDocument(bakUri);
           }
         });
     }
@@ -669,4 +720,18 @@ export class ConfigEditService {
   private friendlyError(code: number): string {
     return printParseErrorCode(code);
   }
+}
+
+/**
+ * Port from a forwardPorts entry: a number, a numeric string, or `"host:port"`.
+ * Mirrors what addPort writes and what the sidebar list parses.
+ */
+function portOfEntry(entry: unknown): number | undefined {
+  if (typeof entry === "number") {
+    return Number.isInteger(entry) && entry > 0 ? entry : undefined;
+  }
+  if (typeof entry !== "string") return undefined;
+  const match = entry.match(/^(.+):(\d+)$/);
+  const port = Number(match ? match[2] : entry);
+  return Number.isInteger(port) && port > 0 ? port : undefined;
 }

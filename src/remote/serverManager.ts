@@ -75,7 +75,11 @@ export interface ServerInfo {
 }
 
 export interface IServerManager {
-  ensureInstalled(containerId: string, remoteUser?: string): Promise<ServerInfo>;
+  ensureInstalled(
+    containerId: string,
+    remoteUser?: string,
+    onLog?: (text: string) => void,
+  ): Promise<ServerInfo>;
   start(containerId: string, remoteUser?: string, config?: Record<string, unknown>): Promise<ServerInfo>;
   stop(containerId: string): Promise<void>;
   getStatus(containerId: string): Promise<ServerInfo | null>;
@@ -578,31 +582,39 @@ export class ServerManager implements IServerManager {
     return cached?.shell || "/bin/sh";
   }
 
-  async ensureInstalled(containerId: string, remoteUser?: string): Promise<ServerInfo> {
+  async ensureInstalled(
+    containerId: string,
+    remoteUser?: string,
+    onLog?: (text: string) => void,
+  ): Promise<ServerInfo> {
+    const log = (msg: string) => {
+      getLogger().info(msg);
+      onLog?.(msg);
+    };
     // Resolve remoteUser early so the result is cached before extension
     // install. The resolved user is threaded through installServer so the
     // install dir is owned by remoteUser, matching how start runs.
     const resolvedUser = remoteUser
       ? await this.preflightRemoteUser(containerId, remoteUser)
       : undefined;
-    getLogger().info(`[install] probing container...`);
+    log(`[install] probing container...`);
     const { arch, commit, binaryPresent, nohupPresent } =
       await this.probeContainer(containerId);
-    getLogger().info(
+    log(
       `[install] arch=${arch} commit=${commit} installed=${binaryPresent} nohup=${nohupPresent}`,
     );
 
     if (!binaryPresent) {
-      await this.installServer(containerId, arch, resolvedUser);
+      await this.installServer(containerId, arch, resolvedUser, onLog);
     } else {
-      getLogger().info(`[install] already installed, skipping download`);
+      log(`[install] already installed, skipping download`);
       // Fast path skips installServer, which is also what bootstraps
       // /tmp/.artizo/bin. That dir is ephemeral; on a persistent install
       // root (bind mount) it can be gone while the server binary survives,
       // and start() fails on the missing nohup. Re-bootstrap only then.
       if (!nohupPresent) {
-        getLogger().info(`[install] nohup missing, re-bootstrapping`);
-        await this.bootstrapBusyboxAndDeployTools(containerId, arch, resolvedUser);
+        log(`[install] nohup missing, re-bootstrapping`);
+        await this.bootstrapBusyboxAndDeployTools(containerId, arch, resolvedUser, onLog);
       }
     }
 
@@ -621,15 +633,20 @@ export class ServerManager implements IServerManager {
     containerId: string,
     arch: string,
     user?: string,
+    onLog?: (text: string) => void,
   ): Promise<void> {
     if (!this.bootstrap) {
       throw new Error(
         "ServerManager has no bootstrap, extensionPath not provided",
       );
     }
-    getLogger().info(`[install] bootstrapping busybox...`);
+    const log = (msg: string) => {
+      getLogger().info(msg);
+      onLog?.(msg);
+    };
+    log(`[install] bootstrapping busybox...`);
     await this.bootstrap.bootstrapBusybox(containerId, arch, user);
-    getLogger().info(`[install] deploying tools...`);
+    log(`[install] deploying tools...`);
     await this.bootstrap.deployTools(containerId, user);
   }
 
@@ -637,12 +654,17 @@ export class ServerManager implements IServerManager {
     containerId: string,
     arch: string,
     user?: string,
+    onLog?: (text: string) => void,
   ): Promise<void> {
     if (!this.bootstrap) {
       throw new Error(
         "ServerManager has no bootstrap, extensionPath not provided",
       );
     }
+    const log = (msg: string) => {
+      getLogger().info(msg);
+      onLog?.(msg);
+    };
 
     const { url } = await buildServerDownloadUrl(this.productInfo, arch);
     const installRoot = await this.getServerInstallRoot(containerId);
@@ -661,7 +683,7 @@ export class ServerManager implements IServerManager {
     // No `rm -rf stagingDir` here: the dir name includes a fresh UUID, so
     // it cannot pre-exist. setup.sh mkdir's it.
 
-    await this.bootstrapBusyboxAndDeployTools(containerId, arch, user);
+    await this.bootstrapBusyboxAndDeployTools(containerId, arch, user, onLog);
 
     const adapter = await getPlatformAdapter();
     // The token is written into every container the user opens unless this
@@ -678,12 +700,12 @@ export class ServerManager implements IServerManager {
 
     // Download server tarball client-side and verify checksum before
     // streaming it into the container.
-    getLogger().info(`[install] downloading server from ${url}...`);
+    log(`[install] downloading server from ${url}...`);
     const { downloadToBuffer } = await import("./download.js");
     const serverBuffer = await downloadToBuffer(url, (received, total) => {
       getLogger().debug(`[install] download progress: ${received}/${total ?? "?"} bytes`);
     });
-    getLogger().info(`[install] downloaded ${serverBuffer.length} bytes`);
+    log(`[install] downloaded ${serverBuffer.length} bytes`);
 
     // Verify checksum if enabled.
     if (this.productInfo.verifyChecksum) {
@@ -707,7 +729,7 @@ export class ServerManager implements IServerManager {
               `Aborting installation. Disable artizo.serverDownload.verifyChecksum to bypass.`,
           );
         }
-        getLogger().info(`[install] checksum verified (${result.algo}, ${result.source})`);
+        log(`[install] checksum verified (${result.algo}, ${result.source})`);
       } else {
         // No checksum source available
         const policy = this.productInfo.onNoChecksum;
@@ -718,17 +740,17 @@ export class ServerManager implements IServerManager {
           );
         }
         if (policy === "warn") {
-          getLogger().info(
+          log(
             `[install] warning: no checksum available (${result.reason}), proceeding without checksum verification`,
           );
         }
         // "allow": proceed silently
       }
     } else {
-      getLogger().info(`[install] checksum verification disabled by setting`);
+      log(`[install] checksum verification disabled by setting`);
     }
 
-    getLogger().info(`[install] extracting server tarball...`);
+    log(`[install] installing server...`);
     await this.bootstrap.runSetup(
       containerId,
       url,
@@ -736,6 +758,7 @@ export class ServerManager implements IServerManager {
       authFiles,
       serverBuffer,
       user,
+      onLog,
     );
 
 
@@ -758,7 +781,7 @@ export class ServerManager implements IServerManager {
       installRoot,
       this.productInfo.commit,
     );
-    getLogger().info(`[install] patching commit + finalizing...`);
+    log(`[install] patching commit + finalizing...`);
     const finalizeCmd =
       `reh=$(sed -n 's/.*"commit": "\\([0-9a-f]*\\)".*/\\1/p' "${productJsonPath}"); ` +
       `if [ -n "$reh" ] && [ "$reh" != "${this.productInfo.commit}" ]; then ` +
@@ -781,7 +804,7 @@ export class ServerManager implements IServerManager {
     // Use the IDE commit for the install dir, matching the official
     // extension convention and zygos.
     this.resolvedCommit = this.productInfo.commit;
-    getLogger().info(`[install] done: ${finalDir}`);
+    log(`[install] done: ${finalDir}`);
   }
 
   /**

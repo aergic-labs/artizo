@@ -16,6 +16,8 @@ Built for [Kiro](https://kiro.dev).
 - [Kiro](https://kiro.dev)
 {{section:requirements-tail}}
 
+{{section:configuration}}
+
 ## License
 
 {{section:license}}

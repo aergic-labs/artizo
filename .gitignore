@@ -11,4 +11,8 @@ nul
 package.json.bak
 plans/
 vendor/devcontainers-cli/package-lock.json
+
+# Built Go exec-wrapper binaries (run: make exec-wrapper)
+tools/exec-wrapper/
+/go/exec-wrapper/exec-wrapper*
 test-project/.devcontainer/devcontainer-lock.json
