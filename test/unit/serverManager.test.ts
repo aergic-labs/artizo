@@ -11,6 +11,8 @@ vi.mock("vscode", () => ({ default: vscodeMock, ...vscodeMock }));
 // Mock download + checksum so installServer doesn't make real HTTP requests.
 vi.mock("../../src/remote/download", () => ({
   downloadToBuffer: vi.fn().mockResolvedValue(Buffer.alloc(0)),
+  putDownloadCache: vi.fn().mockResolvedValue(undefined),
+  evictDownloadCache: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock("../../src/remote/checksum", () => ({
   fetchExpectedChecksum: vi.fn().mockResolvedValue({ reason: "no-source" }),
@@ -1132,6 +1134,86 @@ describe("serverManager", () => {
           "uname",
           "-m",
         ]);
+      });
+    });
+
+    describe("checksum verification", () => {
+      async function installWithChecksum(
+        result: unknown,
+        opts: { verify?: boolean; onNoChecksum?: "warn" | "allow" | "abort" } = {},
+      ): Promise<void> {
+        const download = await import("../../src/remote/download");
+        const checksum = await import("../../src/remote/checksum");
+        vi.mocked(download.downloadToBuffer).mockResolvedValue(
+          Buffer.from("tarball"),
+        );
+        vi.mocked(checksum.fetchExpectedChecksum).mockResolvedValue(
+          result as never,
+        );
+        const productInfo = {
+          ...TEST_PRODUCT_INFO,
+          verifyChecksum: opts.verify ?? true,
+          onNoChecksum: opts.onNoChecksum ?? "warn",
+        };
+        const m = new ServerManager({
+          productInfo,
+          extensionPath: "/fake/path",
+          host: mockHost as never,
+        });
+        setupExecFileResponses([
+          { probeFields: ["x86_64", productInfo.commit, "no", "no", "/usr/bin:/bin"] },
+          { stdout: "" },
+        ]);
+        await m.ensureInstalled("container1");
+      }
+
+      it("aborts when the checksum fetch fails instead of installing unverified", async () => {
+        await expect(
+          installWithChecksum({ reason: "fetch-failed", detail: "ECONNRESET" }),
+        ).rejects.toThrow(/Failed to fetch expected server tarball checksum/);
+      });
+
+      it("evicts the cache entry on a checksum mismatch", async () => {
+        const checksum = await import("../../src/remote/checksum");
+        vi.mocked(checksum.verifyHash).mockReturnValueOnce(false);
+
+        await expect(
+          installWithChecksum({ expectedHash: "deadbeef", algo: "sha256", source: "sidecar" }),
+        ).rejects.toThrow(/checksum mismatch/);
+
+        const download = await import("../../src/remote/download");
+        expect(download.evictDownloadCache).toHaveBeenCalledWith(
+          expect.any(String),
+        );
+      });
+
+      it("caches only after verification passes", async () => {
+        const download = await import("../../src/remote/download");
+        await installWithChecksum({
+          expectedHash: "deadbeef",
+          algo: "sha256",
+          source: "sidecar",
+        });
+
+        expect(download.downloadToBuffer).toHaveBeenCalledWith(
+          expect.any(String),
+          expect.any(Function),
+          { skipCacheWrite: true },
+        );
+        expect(download.putDownloadCache).toHaveBeenCalledWith(
+          expect.any(String),
+          expect.any(Buffer),
+        );
+      });
+
+      it("caches when no checksum source exists and the policy allows it", async () => {
+        const download = await import("../../src/remote/download");
+        await installWithChecksum({ reason: "no-source" }, { onNoChecksum: "allow" });
+
+        expect(download.putDownloadCache).toHaveBeenCalledWith(
+          expect.any(String),
+          expect.any(Buffer),
+        );
       });
     });
 

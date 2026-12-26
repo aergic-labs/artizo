@@ -5,9 +5,7 @@ on:
     branches: [main]
     types: [opened, synchronize, reopened]
 
-permissions:
-  contents: read
-  pull-requests: read
+permissions: {}
 
 concurrency:
   group: pr-${{ github.event.pull_request.number }}
@@ -17,6 +15,9 @@ jobs:
   changelog:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - name: Require a CHANGELOG.md entry
         env:
@@ -35,24 +36,26 @@ jobs:
     if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           submodules: recursive
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "24"
           cache: npm
       - run: npm ci
       - name: Cache vendored CLI dependencies
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: vendor/devcontainers-cli/node_modules
           key: ${{ runner.os }}-vendor-cli-deps-${{ hashFiles('vendor/devcontainers-cli/package.json', 'Makefile') }}
       - name: Mark restored vendored CLI deps current
         run: touch vendor/devcontainers-cli/node_modules/.package-lock.json 2>/dev/null || true
       - run: make package
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: vsix-${{ github.event.pull_request.number }}
           path: artizo-*.vsix
