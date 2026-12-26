@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.12.0] - 2026-12-26
 
 ### Added
 
@@ -520,7 +520,8 @@ provider into focused pieces, dead code cleanup
 
 - Initial release
 
-[Unreleased]: https://github.com/aergic-labs/artizo/compare/v0.11.9...HEAD
+[Unreleased]: https://github.com/aergic-labs/artizo/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/aergic-labs/artizo/compare/v0.11.9...v0.12.0
 [0.11.9]: https://github.com/aergic-labs/artizo/compare/v0.11.8...v0.11.9
 [0.11.8]: https://github.com/aergic-labs/artizo/compare/v0.11.7...v0.11.8
 [0.11.7]: https://github.com/aergic-labs/artizo/compare/v0.11.6...v0.11.7
