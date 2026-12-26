@@ -62,18 +62,33 @@ export class Logger {
   private ensureLogDir(): void {
     if (this.logDirReady) return;
     this.logDirReady = true;
+    const dir = path.dirname(this.logPath);
     try {
-      fs.mkdirSync(path.dirname(this.logPath), { recursive: true });
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      if (process.platform !== "win32") {
+        try { fs.chmodSync(dir, 0o700); } catch { /* best effort */ }
+      }
     } catch {
       // Best effort; the append below will fail the same way.
     }
   }
 
+  /** Append to the log file, keeping it owner-only on POSIX. */
+  private appendToFile(text: string): void {
+    this.ensureLogDir();
+    try {
+      fs.appendFileSync(this.logPath, text, { mode: 0o600 });
+      if (process.platform !== "win32") {
+        try { fs.chmodSync(this.logPath, 0o600); } catch { /* best effort */ }
+      }
+    } catch {
+      /* best effort */
+    }
+  }
+
   private toFile(level: string, msg: string): void {
     if (!this.fileLogging) return;
-    this.ensureLogDir();
-    const line = `[${new Date().toISOString()}] [${level}] ${msg}\n`;
-    try { fs.appendFileSync(this.logPath, line); } catch { /* best effort */ }
+    this.appendToFile(`[${new Date().toISOString()}] [${level}] ${msg}\n`);
   }
 
   debug(message: string): void {
@@ -123,7 +138,7 @@ export class Logger {
   append(text: string): void {
     this.channel.append(text);
     if (this.fileLogging) {
-      try { fs.appendFileSync(this.logPath, text); } catch { /* best effort */ }
+      this.appendToFile(text);
     }
   }
 }

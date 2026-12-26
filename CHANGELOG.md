@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- Release workflow splits verification from publishing, pins GitHub Actions by commit SHA, and runs the lockfile-pinned `ovsx` instead of `npx --yes`.
+
+### Fixed
+
+- Server tarball downloads fail closed when the checksum cannot be fetched, defer cache writes until verification passes, and evict a mismatched cache entry. A failed checksum fetch no longer installs an unverified tarball.
+- `artizo.log` is written to a `0700` directory with `0600` file mode.
+
 ## [0.12.0] - 2026-12-26
 
 ### Added

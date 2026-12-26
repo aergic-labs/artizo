@@ -699,12 +699,18 @@ export class ServerManager implements IServerManager {
     }
 
     // Download server tarball client-side and verify checksum before
-    // streaming it into the container.
+    // streaming it into the container. The cache write is deferred until
+    // verification passes so rejected bytes are never persisted.
     log(`[install] downloading server from ${url}...`);
-    const { downloadToBuffer } = await import("./download.js");
-    const serverBuffer = await downloadToBuffer(url, (received, total) => {
-      getLogger().debug(`[install] download progress: ${received}/${total ?? "?"} bytes`);
-    });
+    const { downloadToBuffer, putDownloadCache, evictDownloadCache } =
+      await import("./download.js");
+    const serverBuffer = await downloadToBuffer(
+      url,
+      (received, total) => {
+        getLogger().debug(`[install] download progress: ${received}/${total ?? "?"} bytes`);
+      },
+      { skipCacheWrite: this.productInfo.verifyChecksum },
+    );
     log(`[install] downloaded ${serverBuffer.length} bytes`);
 
     // Verify checksum if enabled.
@@ -721,6 +727,7 @@ export class ServerManager implements IServerManager {
       if ("expectedHash" in result) {
         const ok = verifyHash(serverBuffer, result.expectedHash, result.algo);
         if (!ok) {
+          await evictDownloadCache(url);
           const actual = computeHash(serverBuffer, result.algo);
           throw new Error(
             `Server tarball checksum mismatch (${result.source}, ${result.algo}).\n` +
@@ -730,6 +737,14 @@ export class ServerManager implements IServerManager {
           );
         }
         log(`[install] checksum verified (${result.algo}, ${result.source})`);
+        await putDownloadCache(url, serverBuffer);
+      } else if (result.reason === "fetch-failed") {
+        // A failed checksum fetch is not the same as "this fork publishes no
+        // checksums". Abort rather than install unverified.
+        throw new Error(
+          `Failed to fetch expected server tarball checksum (${result.detail ?? "network error"}). ` +
+            `Aborting installation rather than skipping verification.`,
+        );
       } else {
         // No checksum source available
         const policy = this.productInfo.onNoChecksum;
@@ -745,6 +760,7 @@ export class ServerManager implements IServerManager {
           );
         }
         // "allow": proceed silently
+        await putDownloadCache(url, serverBuffer);
       }
     } else {
       log(`[install] checksum verification disabled by setting`);

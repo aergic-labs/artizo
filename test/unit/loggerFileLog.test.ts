@@ -96,6 +96,7 @@ describe("Logger file logging", () => {
     expect(fsMock.mkdirSync).toHaveBeenCalledTimes(1);
     expect(fsMock.mkdirSync).toHaveBeenCalledWith(expectedDir(), {
       recursive: true,
+      mode: 0o700,
     });
 
     logger.info("second");
