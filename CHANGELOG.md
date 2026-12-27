@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- `artizo.forwardAuthToken` now defaults to `"prompt"`: asks once per remote host before copying sign-in credentials and remembers the answer. `"always"`, `"never"`, and the legacy booleans are still accepted.
+- Bundled busybox updated to `1.37.0-r35`. Containers record the version they were bootstrapped with, so a version change re-bootstraps instead of leaving a stale busybox behind.
+
 ## [0.12.1] - 2026-12-26
 
 ### Changed

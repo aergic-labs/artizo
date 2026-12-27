@@ -85,7 +85,7 @@ describe("ContainerBootstrap methods", () => {
 
   beforeEach(() => vi.clearAllMocks());
 
-  it("bootstrapBusybox spawns and pipes binary", async () => {
+  it("bootstrapBusybox spawns, pipes binary, and writes .bb-version", async () => {
     const s = vi.fn(),
       c = makeChild();
     s.mockReturnValue(c);
@@ -97,6 +97,8 @@ describe("ContainerBootstrap methods", () => {
       "docker",
       expect.arrayContaining(["exec", "-i"]),
     );
+    const shellCmd = s.mock.calls[0][1].at(-1);
+    expect(shellCmd).toContain("/tmp/.artizo/bin/.bb-version");
     expect(c.stdin.write).toHaveBeenCalled();
     expect(c.stdin.end).toHaveBeenCalled();
   });

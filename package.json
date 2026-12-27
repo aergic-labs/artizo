@@ -523,9 +523,26 @@
           "description": "Append logs to one file in the platform state directory (for example ~/.local/state/artizo/artizo.log on Linux) so logs survive an SSH window close and appear in one tailable file across windows."
         },
         "artizo.forwardAuthToken": {
-          "type": "boolean",
-          "default": true,
-          "description": "Copy the local IDE sign-in token into containers on setup so the server inside can authenticate on its own. Currently applies to Kiro only. Disable to keep the token out of containers.",
+          "oneOf": [
+            {
+              "type": "string",
+              "enum": [
+                "prompt",
+                "always",
+                "never"
+              ],
+              "enumDescriptions": [
+                "Ask once per remote host before copying sign-in credentials and remember the answer.",
+                "Always copy local IDE sign-in credentials to every remote host on setup.",
+                "Never copy local IDE sign-in credentials to remote hosts."
+              ]
+            },
+            {
+              "type": "boolean"
+            }
+          ],
+          "default": "prompt",
+          "description": "Control copying local IDE sign-in credentials into containers on setup so the server inside can authenticate on its own. Copied files persist on the remote after disconnect.",
           "scope": "application"
         },
         "artizo.serverDownload": {

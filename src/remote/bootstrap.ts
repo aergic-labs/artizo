@@ -64,6 +64,9 @@ export interface BootstrapOptions {
   fetcher?: typeof httpsGet;
 }
 
+/** Alpine busybox-static version shipped in tools/busybox/. */
+export const BUNDLED_BUSYBOX_VERSION = "1.37.0-r35";
+
 export interface BootstrapResult {
   home: string;
 }
@@ -103,7 +106,8 @@ export class ContainerBootstrap {
       "mkdir -p /tmp/.artizo/bin && " +
         "cat > /tmp/.artizo/bin/busybox && " +
         "chmod +x /tmp/.artizo/bin/busybox && " +
-        "/tmp/.artizo/bin/busybox --install -s /tmp/.artizo/bin",
+        "/tmp/.artizo/bin/busybox --install -s /tmp/.artizo/bin && " +
+        `printf '%s' '${BUNDLED_BUSYBOX_VERSION}' > /tmp/.artizo/bin/.bb-version`,
     );
     const child = await this.spawner(this.dockerPathOverride ?? getDockerPath(), args);
 
