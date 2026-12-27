@@ -39,6 +39,7 @@ vi.mock("../../src/remote/bootstrap", () => {
   const mockDeployTools = vi.fn().mockResolvedValue(undefined);
   const mockRunSetup = vi.fn().mockResolvedValue({ home: "/root" });
   return {
+    BUNDLED_BUSYBOX_VERSION: "1.37.0-r35",
     ContainerBootstrap: vi.fn(function () {
       return {
         bootstrapBusybox: mockBootstrapBusybox,
@@ -83,6 +84,7 @@ import {
   buildStartCommand,
   parseProbeOutput,
   isValidDockerUser,
+  resolveAuthHost,
   type ServerManagerOptions,
 } from "../../src/remote/serverManager";
 import type { ProductInfo } from "../../src/remote/productInfo";
@@ -120,7 +122,10 @@ function setupExecFileResponses(
     stdout?: string;
     stderr?: string;
     exitCode?: number;
+    /** arch, commit, present, nohup, PATH. The busybox-version field defaults
+     *  to "yes" unless `busyboxCurrent` is specified. */
     probeFields?: [string, string, string, string, string];
+    busyboxCurrent?: "yes" | "no";
     /** Marks the response consumed by `probeUserEnv` (cat /proc/self/environ). */
     userEnvProbe?: boolean;
   }>,
@@ -140,7 +145,9 @@ function setupExecFileResponses(
       let stdout = response.stdout ?? "";
       if (response.probeFields) {
         const m = command.join(" ").match(/ARTPROBE-[0-9a-f]+/);
-        stdout = `${m?.[0] ?? "ARTPROBE-unknown"}\n${response.probeFields.join("\n")}\n`;
+        const [arch, commit, present, nohup, path] = response.probeFields;
+        const bb = response.busyboxCurrent ?? "yes";
+        stdout = `${m?.[0] ?? "ARTPROBE-unknown"}\n${[arch, commit, present, nohup, bb, path].join("\n")}\n`;
       }
       if (response.userEnvProbe) {
         // probeUserEnv runs `<shell> <flag> 'echo -n <nonce>; cat
@@ -468,6 +475,12 @@ describe("serverManager", () => {
         mockReadKiroToken.mockReturnValue([
           { path: ".aws/sso/cache/kiro-auth-token.json", content: '{"token":"mock"}' },
         ]);
+        (vscodeMock.workspace.getConfiguration as any).mockImplementationOnce(
+          () => ({
+            get: (key: string, defaultValue: unknown) =>
+              key === "forwardAuthToken" ? "always" : defaultValue,
+          }),
+        );
 
         setupExecFileResponses([
           { probeFields: ["x86_64", TEST_PRODUCT_INFO.commit, "no", "no", "/usr/bin:/bin"] },
@@ -516,6 +529,177 @@ describe("serverManager", () => {
           undefined,
           undefined,
         );
+      });
+
+      it("prompts once per host and forwards when allowed", async () => {
+        mockReadKiroToken.mockReturnValue([
+          { path: ".aws/sso/cache/kiro-auth-token.json", content: '{"token":"mock"}' },
+        ]);
+        (vscodeMock.window.showInformationMessage as any).mockResolvedValueOnce(
+          "Allow for This Host",
+        );
+
+        setupExecFileResponses([
+          { probeFields: ["x86_64", TEST_PRODUCT_INFO.commit, "no", "no", "/usr/bin:/bin"] },
+          { stdout: "" },
+        ]);
+
+        await manager.ensureInstalled("container1");
+
+        expect(vscodeMock.window.showInformationMessage).toHaveBeenCalledTimes(1);
+        expect(mockRunSetup).toHaveBeenCalledWith(
+          "container1",
+          expect.any(String),
+          expect.any(String),
+          [{ path: ".aws/sso/cache/kiro-auth-token.json", content: '{"token":"mock"}' }],
+          expect.any(Buffer),
+          undefined,
+          undefined,
+        );
+      });
+
+      it("does not forward when denied at the prompt", async () => {
+        mockReadKiroToken.mockReturnValue([
+          { path: ".aws/sso/cache/kiro-auth-token.json", content: '{"token":"mock"}' },
+        ]);
+        (vscodeMock.window.showInformationMessage as any).mockResolvedValueOnce(
+          "Deny for This Host",
+        );
+
+        setupExecFileResponses([
+          { probeFields: ["x86_64", TEST_PRODUCT_INFO.commit, "no", "no", "/usr/bin:/bin"] },
+          { stdout: "" },
+        ]);
+
+        await manager.ensureInstalled("container1");
+
+        expect(mockRunSetup).toHaveBeenCalledWith(
+          "container1",
+          expect.any(String),
+          expect.any(String),
+          [],
+          expect.any(Buffer),
+          undefined,
+          undefined,
+        );
+      });
+
+      it("remembers an allow decision and skips the prompt next time", async () => {
+        mockReadKiroToken.mockReturnValue([
+          { path: ".aws/sso/cache/kiro-auth-token.json", content: '{"token":"mock"}' },
+        ]);
+        const store: Record<string, unknown> = {
+          "artizo.forwardAuthTokenHosts": { local: "allow" },
+        };
+        const remembering = new ServerManager({
+          productInfo: TEST_PRODUCT_INFO,
+          extensionPath: "/fake/path",
+          host: mockHost as any,
+          globalState: {
+            get: (k: string, d?: unknown) => (k in store ? store[k] : d),
+            update: async (k: string, v: unknown) => {
+              store[k] = v;
+            },
+            keys: () => Object.keys(store),
+          } as never,
+        });
+
+        setupExecFileResponses([
+          { probeFields: ["x86_64", TEST_PRODUCT_INFO.commit, "no", "no", "/usr/bin:/bin"] },
+          { stdout: "" },
+        ]);
+
+        await remembering.ensureInstalled("container1");
+
+        expect(vscodeMock.window.showInformationMessage).not.toHaveBeenCalled();
+        expect(mockRunSetup).toHaveBeenCalledWith(
+          "container1",
+          expect.any(String),
+          expect.any(String),
+          [{ path: ".aws/sso/cache/kiro-auth-token.json", content: '{"token":"mock"}' }],
+          expect.any(Buffer),
+          undefined,
+          undefined,
+        );
+      });
+
+      it("re-bootstraps busybox when .bb-version is stale even if server and nohup exist", async () => {
+        mockBootstrapBusybox.mockClear();
+        mockDeployTools.mockClear();
+
+        setupExecFileResponses([
+          {
+            probeFields: ["x86_64", TEST_PRODUCT_INFO.commit, "yes", "yes", "/usr/bin:/bin"],
+            busyboxCurrent: "no",
+          },
+        ]);
+
+        await manager.ensureInstalled("container1");
+
+        expect(mockBootstrapBusybox).toHaveBeenCalledWith("container1", "x64", undefined);
+        expect(mockDeployTools).toHaveBeenCalledWith("container1", undefined);
+      });
+
+      describe("resolveAuthHost", () => {
+        const env = vscodeMock.env as Record<string, unknown>;
+        const origRemoteName = env.remoteName;
+        const origRemoteAuthority = env.remoteAuthority;
+
+        const restoreEnv = () => {
+          env.remoteName = origRemoteName;
+          env.remoteAuthority = origRemoteAuthority;
+        };
+
+        it("keys local host and local devcontainer under 'local' (never per container)", () => {
+          try {
+            env.remoteName = undefined;
+            env.remoteAuthority = undefined;
+            expect(resolveAuthHost()).toEqual({ key: "local", label: "local Docker" });
+
+            const pathHex = Buffer.from("/home/user/proj", "utf-8").toString("hex");
+            env.remoteName = "artizo-container";
+            env.remoteAuthority = `artizo-container+${pathHex}`;
+            expect(resolveAuthHost()).toEqual({ key: "local", label: "local Docker" });
+          } finally {
+            restoreEnv();
+          }
+        });
+
+        it("keeps plain RemoteSSH authorities verbatim (including user@host)", () => {
+          try {
+            env.remoteName = "ssh-remote";
+            env.remoteAuthority = "ssh-remote+alice@devbox";
+            expect(resolveAuthHost()).toEqual({
+              key: "ssh-remote+alice@devbox",
+              label: "alice@devbox",
+            });
+          } finally {
+            restoreEnv();
+          }
+        });
+
+        it("keys RemoteSSHDevContainer on the parent SSH authority and formats hostName for display", () => {
+          try {
+            const sshJson = JSON.stringify({ hostName: "devbox", user: "alice", port: 2222 });
+            const sshAuth = `ssh-remote+${Buffer.from(sshJson, "utf-8").toString("hex")}`;
+            const containerPayload = JSON.stringify({
+              v: 1,
+              via: sshAuth,
+              hostWorkspacePath: "/home/alice/repo",
+              workspacePath: "/workspaces/repo",
+            });
+            const containerHex = Buffer.from(containerPayload, "utf-8").toString("hex");
+
+            env.remoteName = "artizo-container";
+            env.remoteAuthority = `artizo-container+${containerHex}@${sshAuth}`;
+            expect(resolveAuthHost()).toEqual({
+              key: sshAuth,
+              label: "alice@devbox:2222",
+            });
+          } finally {
+            restoreEnv();
+          }
+        });
       });
 
       it("installs on arm64 when binary is not present", async () => {

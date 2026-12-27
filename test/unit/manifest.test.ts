@@ -68,9 +68,19 @@ describe("manifest scopes", () => {
 });
 
 describe("auth file forwarding", () => {
-  it("defaults to on (opt-out)", () => {
+  it("defaults to asking once per host", () => {
     const def = (props["artizo.forwardAuthToken"] as { default?: unknown })?.default;
-    expect(def).toBe(true);
+    expect(def).toBe("prompt");
+  });
+
+  it("accepts the prompt/always/never enum and legacy booleans", () => {
+    const setting = props["artizo.forwardAuthToken"] as {
+      oneOf?: Array<{ type?: string; enum?: string[] }>;
+    };
+    const branches = setting.oneOf ?? [];
+    const enumBranch = branches.find((b) => b.type === "string");
+    expect(enumBranch?.enum).toEqual(["prompt", "always", "never"]);
+    expect(branches.some((b) => b.type === "boolean")).toBe(true);
   });
 });
 

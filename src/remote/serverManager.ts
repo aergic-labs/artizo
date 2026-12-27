@@ -33,13 +33,14 @@ import type { Host } from "../host/host";
 import { type ProductInfo, buildServerDownloadUrl } from "./productInfo";
 import { getPlatformAdapter } from "../platform";
 import { getLogger } from "../utils/logger";
+import { ExecutionTier, getTier } from "../host/state";
 import {
   parseShellFromGetent,
   probeUserEnv,
   type UserEnvProbe,
 } from "./userEnvProbe";
 
-import { ContainerBootstrap } from "./bootstrap";
+import { BUNDLED_BUSYBOX_VERSION, ContainerBootstrap } from "./bootstrap";
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -230,6 +231,62 @@ export interface ServerManagerOptions {
   telemetryLevel?: string;
   extensionPath?: string;
   host: Host;
+  /** Remembers per-host auth-forwarding decisions. */
+  globalState?: vscode.Memento;
+}
+
+/** Human-readable display label for an SSH authority string (modal copy only). */
+function formatSshAuthorityLabel(authority: string): string {
+  const plus = authority.indexOf("+");
+  const raw = plus === -1 ? authority : authority.substring(plus + 1);
+  if (raw.length > 0 && raw.length % 2 === 0 && /^[0-9a-fA-F]+$/.test(raw)) {
+    try {
+      const decoded = Buffer.from(raw, "hex").toString("utf-8");
+      const parsed = JSON.parse(decoded) as Record<string, unknown>;
+      if (typeof parsed.hostName === "string" && parsed.hostName) {
+        const user =
+          typeof parsed.user === "string" && parsed.user
+            ? `${parsed.user}@`
+            : "";
+        const port =
+          typeof parsed.port === "number" && parsed.port !== 22
+            ? `:${parsed.port}`
+            : "";
+        return `${user}${parsed.hostName}${port}`;
+      }
+    } catch {
+      // Not a JSON-encoded SSH authority; fall through to raw.
+    }
+  }
+  return raw || authority;
+}
+
+/**
+ * Stable per-Docker-host key and human-readable label for auth-forwarding
+ * consent. Local Docker tiers share `"local"`; SSH tiers key on the parent
+ * SSH authority (never per container).
+ */
+export function resolveAuthHost(): { key: string; label: string } {
+  const tier = getTier();
+  let sshAuthority: string | undefined;
+  if (tier.tier === ExecutionTier.RemoteSSH) {
+    sshAuthority = tier.remoteAuthority;
+  } else if (
+    tier.tier === ExecutionTier.RemoteSSHDevContainer &&
+    tier.remoteAuthority
+  ) {
+    const at = tier.remoteAuthority.indexOf("@");
+    if (at !== -1) {
+      sshAuthority = tier.remoteAuthority.substring(at + 1);
+    }
+  }
+  if (!sshAuthority) {
+    return { key: "local", label: "local Docker" };
+  }
+  return {
+    key: sshAuthority,
+    label: formatSshAuthorityLabel(sshAuthority),
+  };
 }
 
 /** Server lifecycle manager implementation. */
@@ -239,6 +296,7 @@ export class ServerManager implements IServerManager {
   private readonly productInfo: ProductInfo;
   private readonly telemetryLevel: string;
   private readonly bootstrap: ContainerBootstrap | null;
+  private readonly globalState: vscode.Memento | undefined;
 
   /**
    * Cached REH commit, resolved from the extracted tarball's product.json.
@@ -274,6 +332,7 @@ export class ServerManager implements IServerManager {
       onNoChecksum: "warn",
     };
     this.telemetryLevel = options?.telemetryLevel ?? "off";
+    this.globalState = options?.globalState;
     this.bootstrap = options?.extensionPath
       ? new ContainerBootstrap({
           dockerPath: this.dockerPathOverride,
@@ -284,6 +343,57 @@ export class ServerManager implements IServerManager {
 
   getCompatibleVersion(): string {
     return this.productInfo.commit;
+  }
+
+  /**
+   * Decide whether to copy the IDE's sign-in credentials into the container.
+   *
+   * `artizo.forwardAuthToken` is "prompt" (default), "always", "never", or a
+   * legacy boolean. "prompt" asks once per remote host and remembers the
+   * answer: the files stay on the host after disconnect, so the question is
+   * worth asking exactly once.
+   */
+  private async resolveAuthFiles(
+    adapter: Awaited<ReturnType<typeof getPlatformAdapter>>,
+  ): Promise<{ path: string; content: string }[]> {
+    if (!adapter.readAuthFiles) return [];
+
+    const setting = vscode.workspace
+      .getConfiguration("artizo")
+      .get<string | boolean>("forwardAuthToken", "prompt");
+    if (setting === false || setting === "never") {
+      getLogger().info("[install] auth files not forwarded (setting is off)");
+      return [];
+    }
+    if (setting === true || setting === "always") {
+      return adapter.readAuthFiles?.() ?? [];
+    }
+
+    const files = adapter.readAuthFiles?.() ?? [];
+    if (files.length === 0) return [];
+
+    const host = resolveAuthHost();
+    const stateKey = "artizo.forwardAuthTokenHosts";
+    const remembered =
+      this.globalState?.get<Record<string, "allow" | "deny">>(stateKey) ?? {};
+    if (remembered[host.key] === "allow") return files;
+    if (remembered[host.key] === "deny") return [];
+
+    const choice = await vscode.window.showInformationMessage(
+      `Copy your IDE sign-in credentials (${files
+        .map((f) => f.path)
+        .join(", ")}) to ${host.label}? These files stay in the container after you disconnect.`,
+      { modal: true },
+      "Allow for This Host",
+      "Deny for This Host",
+    );
+    if (choice === undefined) return [];
+    const decision = choice === "Allow for This Host" ? "allow" : "deny";
+    await this.globalState?.update(stateKey, {
+      ...remembered,
+      [host.key]: decision,
+    });
+    return decision === "allow" ? files : [];
   }
 
   /**
@@ -458,6 +568,7 @@ export class ServerManager implements IServerManager {
     commit: string;
     binaryPresent: boolean;
     nohupPresent: boolean;
+    busyboxCurrent: boolean;
   }> {
     const installRoot = await this.getServerInstallRoot(containerId);
     const serverDataDir = this.getServerDataDir(installRoot);
@@ -481,8 +592,9 @@ export class ServerManager implements IServerManager {
       commitResolution +
       `p=no; [ -f "${serverDataDir}/bin/$c/bin/${binaryName}" ] && p=yes; ` +
       `n=no; [ -x /tmp/.artizo/bin/nohup ] && n=yes; ` +
+      `b=no; [ "$(cat /tmp/.artizo/bin/.bb-version 2>/dev/null)" = "${BUNDLED_BUSYBOX_VERSION}" ] && b=yes; ` +
       `printf '%s\\n' '${marker}'; ` +
-      `printf '%s\\n' "$a" "$c" "$p" "$n" "$PATH"`;
+      `printf '%s\\n' "$a" "$c" "$p" "$n" "$b" "$PATH"`;
 
     getLogger().debug(`[install] probeContainer: ${cmd}`);
     const result = await this.host.dockerExec(containerId, [
@@ -503,10 +615,10 @@ export class ServerManager implements IServerManager {
         `Container probe: marker not found in output: ${result.stdout.slice(0, 200)}`,
       );
     }
-    const fields = lines.slice(markerIdx + 1, markerIdx + 6);
-    if (fields.length < 5) {
+    const fields = lines.slice(markerIdx + 1, markerIdx + 7);
+    if (fields.length < 6) {
       throw new Error(
-        `Container probe: expected 5 fields after marker, got ${fields.length}: ${result.stdout.slice(0, 200)}`,
+        `Container probe: expected 6 fields after marker, got ${fields.length}: ${result.stdout.slice(0, 200)}`,
       );
     }
 
@@ -514,13 +626,14 @@ export class ServerManager implements IServerManager {
     const commit = fields[1].trim() || this.productInfo.commit;
     const binaryPresent = fields[2].trim() === "yes";
     const nohupPresent = fields[3].trim() === "yes";
-    this.probedContainerPath = fields[4].trim() || undefined;
+    const busyboxCurrent = fields[4].trim() === "yes";
+    this.probedContainerPath = fields[5].trim() || undefined;
 
     // Cache for subsequent resolveServerCommit / detectArch calls.
     this.resolvedArch = arch;
     this.resolvedCommit = commit;
 
-    return { arch, commit, binaryPresent, nohupPresent };
+    return { arch, commit, binaryPresent, nohupPresent, busyboxCurrent };
   }
 
   async preflightRemoteUser(containerId: string, remoteUser?: string): Promise<string | undefined> {
@@ -598,10 +711,10 @@ export class ServerManager implements IServerManager {
       ? await this.preflightRemoteUser(containerId, remoteUser)
       : undefined;
     log(`[install] probing container...`);
-    const { arch, commit, binaryPresent, nohupPresent } =
+    const { arch, commit, binaryPresent, nohupPresent, busyboxCurrent } =
       await this.probeContainer(containerId);
     log(
-      `[install] arch=${arch} commit=${commit} installed=${binaryPresent} nohup=${nohupPresent}`,
+      `[install] arch=${arch} commit=${commit} installed=${binaryPresent} nohup=${nohupPresent} busybox=${busyboxCurrent ? "current" : "stale"}`,
     );
 
     if (!binaryPresent) {
@@ -612,8 +725,10 @@ export class ServerManager implements IServerManager {
       // /tmp/.artizo/bin. That dir is ephemeral; on a persistent install
       // root (bind mount) it can be gone while the server binary survives,
       // and start() fails on the missing nohup. Re-bootstrap only then.
-      if (!nohupPresent) {
-        log(`[install] nohup missing, re-bootstrapping`);
+      if (!nohupPresent || !busyboxCurrent) {
+        log(
+          `[install] ${!nohupPresent ? "nohup missing" : "busybox version changed"}, re-bootstrapping`,
+        );
         await this.bootstrapBusyboxAndDeployTools(containerId, arch, resolvedUser, onLog);
       }
     }
@@ -686,17 +801,7 @@ export class ServerManager implements IServerManager {
     await this.bootstrapBusyboxAndDeployTools(containerId, arch, user, onLog);
 
     const adapter = await getPlatformAdapter();
-    // The token is written into every container the user opens unless this
-    // is turned off. Currently only Kiro has auth files to forward.
-    const forwardAuth = vscode.workspace
-      .getConfiguration("artizo")
-      .get<boolean>("forwardAuthToken", true);
-    const authFiles = forwardAuth ? (adapter.readAuthFiles?.() ?? []) : [];
-    if (!forwardAuth) {
-      getLogger().info(
-        "[install] auth files not forwarded (artizo.forwardAuthToken is off)",
-      );
-    }
+    const authFiles = await this.resolveAuthFiles(adapter);
 
     // Download server tarball client-side and verify checksum before
     // streaming it into the container. The cache write is deferred until

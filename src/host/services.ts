@@ -373,6 +373,7 @@ export function createServices(
     productInfo,
     extensionPath: context.extensionPath,
     host: host!,
+    globalState: context.globalState,
   });
 
   // Wire the serverManager into the resolver (it was created without one)

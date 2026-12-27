@@ -24,11 +24,11 @@ const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const DEST_DIR = `${ROOT}/tools/busybox`;
 
 // Pinned Alpine busybox-static release and expected extracted binary SHA-256.
-const ALPINE_VERSION = "3.23";
-const BUSYBOX_VERSION = "1.37.0-r34";
+const ALPINE_VERSION = "3.24";
+const BUSYBOX_VERSION = "1.37.0-r35";
 const PINNED_SHA256 = {
-  x86_64: "cfb7eac98dd47b927e87a5c4efed1a3b5bdebfc8026b4c9cead33fe75962ed17",
-  aarch64: "4d387d7a35f7fd5cec0200b07eec92f48230a76d221842adf0f0a939c4a70927",
+  x86_64: "660728e2373b9043faa65932f26dfbb7291f9927bb9888451e42a4d2cbaff55e",
+  aarch64: "09f52d938190b3b101505c4011ee1a611c5a61ea745008aa6b37bc8f3cdc0345",
 };
 
 // Alpine CDN arch -> our runtime arch (matches validateArch in serverManager.ts)
