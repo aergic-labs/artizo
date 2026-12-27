@@ -1,23 +1,6 @@
-# Artizo Dev Containers for Kiro
+# Artizo Dev Containers
 
-{{section:intro}}
+This package is deprecated and disabled. It does nothing except tell you to
+switch.
 
-Built for [Kiro](https://kiro.dev).
-
-## Features
-
-{{section:features-head}}
-- **AI-assisted setup** - create, update, or repair devcontainer.json with integrated Kiro assist
-{{section:features-tail}}
-- **Kiro credential sync** - automatic sync of credentials
-
-## Requirements
-
-- [Kiro](https://kiro.dev)
-{{section:requirements-tail}}
-
-{{section:configuration}}
-
-## License
-
-{{section:license}}
+Install the new [Artizo Dev Containers](https://open-vsx.org/extension/aergic/artizo-vscodium) instead.

@@ -54,6 +54,7 @@ import {
   getDockerPath,
   resolveRuntime,
 } from "./docker/execPolicy";
+import { showDeprecationNotice } from "./lifecycle/deprecation";
 
 /**
  * Called when the extension is activated.
@@ -85,6 +86,18 @@ export async function activate(
     trace: LogLevel.Trace,
   };
   getLogger().setLevel(logLevelMap[logLevelConfig] ?? LogLevel.Info);
+
+  // Deprecation guard. Keyed on the installed VSIX identity, never the IDE.
+  // The deprecated build registers nothing in either branch: no resolvers, no
+  // commands, no services, no activation-time prompts. Its only job is the
+  // toast. replacementInstalled picks which toast, not whether to activate.
+  const deprecation = await showDeprecationNotice(context);
+  if (deprecation.deprecated) {
+    getLogger().info(
+      `Artizo ${deprecation.selfId} is deprecated; registering nothing.`,
+    );
+    return;
+  }
 
   // Reveal the diagnostics output channel (sidebar "Show Log" button).
   context.subscriptions.push(

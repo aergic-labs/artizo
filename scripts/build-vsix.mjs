@@ -32,6 +32,53 @@ const readmeSections = (() => {
   return sections;
 })();
 
+/**
+ * Strip items declared in __strip from the merged package.json.
+ *
+ * - contributes: true      delete the whole contributes block
+ * - commands: [...]        remove those command contributions and menu entries
+ * - activationEvents: [...] remove those activation events
+ * - configuration: [...]   remove those configuration property keys
+ */
+function stripFromMerged(merged, strip) {
+  if (strip.contributes === true) {
+    delete merged.contributes;
+  }
+
+  const strippedCommands = new Set(strip.commands ?? []);
+
+  if (strippedCommands.size > 0 && merged.contributes?.commands) {
+    merged.contributes.commands = merged.contributes.commands.filter(
+      (c) => !strippedCommands.has(c.command),
+    );
+  }
+
+  // Also strip menu entries that reference stripped commands.
+  if (strippedCommands.size > 0 && merged.contributes?.menus) {
+    for (const menuKey of Object.keys(merged.contributes.menus)) {
+      const entries = merged.contributes.menus[menuKey];
+      if (Array.isArray(entries)) {
+        merged.contributes.menus[menuKey] = entries.filter(
+          (e) => !strippedCommands.has(e.command),
+        );
+      }
+    }
+  }
+
+  if (strip.activationEvents && merged.activationEvents) {
+    const events = new Set(strip.activationEvents);
+    merged.activationEvents = merged.activationEvents.filter(
+      (e) => !events.has(e),
+    );
+  }
+
+  if (strip.configuration && merged.contributes?.configuration?.properties) {
+    for (const key of strip.configuration) {
+      delete merged.contributes.configuration.properties[key];
+    }
+  }
+}
+
 function expandSections(text) {
   return text.replace(/\{\{section:(\S+)\}\}/g, (_match, name) => {
     const content = readmeSections[name];
@@ -168,9 +215,17 @@ try {
 
   // Merge vendor package.json over base
   const vendorOverride = JSON.parse(fs.readFileSync(vendorPkgPath, "utf-8"));
+  const stripSpec = vendorOverride.__strip;
+  delete vendorOverride.__strip;
   const merged = { ...basePkg, ...vendorOverride };
   delete merged.scripts;
   delete merged.devDependencies;
+
+  // Strip items declared in __strip from the merged package.json. Lets a
+  // vendor build remove base contributions that do not apply to it.
+  if (stripSpec) {
+    stripFromMerged(merged, stripSpec);
+  }
 
   // Generate vendor README: each target ships its own vendor README at
   // vendor/<target>/README.md; both expand {{section:name}} from README.md.

@@ -778,3 +778,4 @@ body {
 .panel::-webkit-scrollbar-thumb:hover {
     background: var(--vscode-scrollbarSlider-hoverBackground);
 }
+
