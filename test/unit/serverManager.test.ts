@@ -29,9 +29,15 @@ vi.mock("node:fs", async () => ({
   readFileSync: vi.fn(),
 }));
 
+const { mockDockerSpawn } = vi.hoisted(() => ({
+  mockDockerSpawn: vi.fn(),
+}));
+
 vi.mock("../../src/utils/dockerUtils", () => ({
   dockerExec: vi.fn(),
   execFilePromise: vi.fn(),
+  dockerSpawn: mockDockerSpawn,
+  childPipes: (c: any) => ({ stdin: c.stdin, stdout: c.stdout, stderr: c.stderr }),
 }));
 
 vi.mock("../../src/remote/bootstrap", () => {
@@ -73,10 +79,15 @@ vi.mock("../../src/platform", () => ({
   }),
 }));
 
-vi.mock("node:crypto", () => ({
-  randomUUID: () => "test-uuid-1234-5678-abcd-ef0123456789",
-  randomBytes: () => Buffer.from("0123456789abcdef", "hex"),
-}));
+vi.mock("node:crypto", async () => {
+  const actual =
+    await vi.importActual<typeof import("node:crypto")>("node:crypto");
+  return {
+    createHash: actual.createHash,
+    randomUUID: () => "test-uuid-1234-5678-abcd-ef0123456789",
+    randomBytes: () => Buffer.from("0123456789abcdef", "hex"),
+  };
+});
 
 import {
   ServerManager,
@@ -88,6 +99,7 @@ import {
   type ServerManagerOptions,
 } from "../../src/remote/serverManager";
 import type { ProductInfo } from "../../src/remote/productInfo";
+import { settingsHash } from "../../src/config/machineSettings";
 // Access mock internals via the mocked module
 const bootstrapModule = (await import("../../src/remote/bootstrap")) as any;
 const {
@@ -1050,6 +1062,85 @@ describe("serverManager", () => {
         // No further docker exec calls beyond the probe (no stop, no start,
         // no waitForPort).
         expect(mockHost.dockerExec.mock.calls.length).toBe(4);
+      });
+
+      it("applies customizations.vscode.settings to the machine settings file via stdin", async () => {
+        let written = "";
+        const listeners: Record<string, Array<(...args: any[]) => void>> = {};
+        const fakeChild = {
+          stdin: {
+            write: vi.fn((chunk: string) => {
+              written += chunk;
+            }),
+            end: vi.fn(() => {
+              queueMicrotask(() => {
+                for (const fn of listeners.close ?? []) fn(0);
+              });
+            }),
+            on: vi.fn(),
+          },
+          stdout: { on: vi.fn() },
+          stderr: { on: vi.fn() },
+          on: vi.fn((event: string, fn: (...args: any[]) => void) => {
+            (listeners[event] ??= []).push(fn);
+          }),
+        };
+        mockDockerSpawn.mockReset().mockResolvedValueOnce(fakeChild);
+
+        setupExecFileResponses([
+          // detectArch
+          { stdout: "x86_64\n" },
+          // resolveServerCommit
+          { stdout: JSON.stringify({ commit: TEST_PRODUCT_INFO.commit }) },
+          // ensureConnectionToken
+          { stdout: "my-token\n" },
+          // machine settings marker: not applied yet
+          { exitCode: 1, stdout: "" },
+          // existing settings.json: absent
+          { exitCode: 1, stdout: "" },
+          // probe: live server on port 8080
+          { stdout: "REUSE:1234:8080\n" },
+        ]);
+
+        const info = await manager.start("container1", undefined, {
+          customizations: {
+            vscode: { settings: { "rust-analyzer.cargo.features": "all" } },
+          },
+        });
+
+        expect(info.port).toBe(8080);
+        expect(mockDockerSpawn).toHaveBeenCalledTimes(1);
+        const spawnArgs = mockDockerSpawn.mock.calls[0][1] as string[];
+        expect(spawnArgs).toEqual(expect.arrayContaining(["exec", "-i", "container1", "sh", "-c"]));
+        const script = spawnArgs[spawnArgs.indexOf("-c") + 1] as string;
+        expect(script).toContain("/tmp/.kiro-server/data/Machine/settings.json");
+        expect(script).toContain(".artizo-settings.hash");
+        // Settings payload must stream via stdin, never appear on argv.
+        expect(script).not.toContain("rust-analyzer.cargo.features");
+        expect(written).toContain('"rust-analyzer.cargo.features": "all"');
+      });
+
+      it("skips rewriting machine settings when the applied hash matches", async () => {
+        mockDockerSpawn.mockReset();
+        const settings = { "rust-analyzer.cargo.features": "all" };
+        setupExecFileResponses([
+          // detectArch
+          { stdout: "x86_64\n" },
+          // resolveServerCommit
+          { stdout: JSON.stringify({ commit: TEST_PRODUCT_INFO.commit }) },
+          // ensureConnectionToken
+          { stdout: "my-token\n" },
+          // machine settings marker: same settings already applied
+          { stdout: `${settingsHash(settings)}\n` },
+          // probe: live server on port 8080
+          { stdout: "REUSE:1234:8080\n" },
+        ]);
+
+        await manager.start("container1", undefined, {
+          customizations: { vscode: { settings } },
+        });
+
+        expect(mockDockerSpawn).not.toHaveBeenCalled();
       });
 
       it("starts fresh when the pidFile is stale (dead pid)", async () => {

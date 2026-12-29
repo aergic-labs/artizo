@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- `customizations.vscode.settings` from devcontainer.json is now applied to the container's remote settings (`data/Machine/settings.json`). Previously the settings were ignored and Remote Settings stayed empty. Other settings and comments are kept, and a reconnect does not overwrite edits made in Remote Settings unless the devcontainer settings change.
+
 ## [0.13.0] - 2026-12-27
 
 ### Changed

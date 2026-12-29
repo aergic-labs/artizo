@@ -34,6 +34,8 @@ import { type ProductInfo, buildServerDownloadUrl } from "./productInfo";
 import { getPlatformAdapter } from "../platform";
 import { getLogger } from "../utils/logger";
 import { ExecutionTier, getTier } from "../host/state";
+import { childPipes, dockerSpawn } from "../utils/dockerUtils";
+import { getDockerPath } from "../docker/execPolicy.js";
 import {
   parseShellFromGetent,
   probeUserEnv,
@@ -41,6 +43,13 @@ import {
 } from "./userEnvProbe";
 
 import { BUNDLED_BUSYBOX_VERSION, ContainerBootstrap } from "./bootstrap";
+import {
+  buildMachineSettingsWriteScript,
+  extractVscodeSettings,
+  machineSettingsPaths,
+  mergeMachineSettings,
+  settingsHash,
+} from "../config/machineSettings";
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -993,6 +1002,93 @@ export class ServerManager implements IServerManager {
   }
 
   /**
+   * Merge `customizations.vscode.settings` from the devcontainer config into
+   * the container's remote (machine) settings file.
+   *
+   * The server reads remote settings from `data/Machine/settings.json` under
+   * its data dir. Values are merged as JSONC edits so other settings and
+   * comments are kept. A hash of the applied values is stored next to the
+   * file: while it matches, the merge is skipped so edits the user made in
+   * Remote Settings survive reconnects until the config's settings change.
+   *
+   * Best-effort: a failure is logged and does not block the connect.
+   */
+  private async applyMachineSettings(
+    containerId: string,
+    serverDataDir: string,
+    config: Record<string, unknown> | undefined,
+    remoteUser?: string,
+  ): Promise<void> {
+    const settings = extractVscodeSettings(config);
+    if (Object.keys(settings).length === 0) return;
+
+    const paths = machineSettingsPaths(serverDataDir);
+    const hash = settingsHash(settings);
+    const options = remoteUser ? { user: remoteUser } : undefined;
+    const log = getLogger();
+
+    try {
+      const marker = await this.host.dockerExec(
+        containerId,
+        ["cat", paths.marker],
+        options,
+      );
+      if (marker.exitCode === 0 && marker.stdout.trim() === hash) {
+        log.debug(
+          `[settings] devcontainer settings already applied in ${containerId.slice(0, 12)}`,
+        );
+        return;
+      }
+
+      const existing = await this.host.dockerExec(
+        containerId,
+        ["cat", paths.settings],
+        options,
+      );
+      const existingText = existing.exitCode === 0 ? existing.stdout : "";
+      const merged = mergeMachineSettings(existingText, settings);
+
+      const writeArgs = ["exec", "-i"];
+      if (remoteUser) writeArgs.push("-u", remoteUser);
+      writeArgs.push(
+        containerId,
+        "sh",
+        "-c",
+        buildMachineSettingsWriteScript(paths, hash),
+      );
+      const child = await dockerSpawn(
+        this.dockerPathOverride ?? getDockerPath(),
+        writeArgs,
+      );
+      const pipes = childPipes(child);
+      let stderr = "";
+      pipes.stderr.on("data", (c: Buffer) => (stderr += c.toString()));
+      const exit = new Promise<number>((resolve, reject) => {
+        child.on("close", (code) => resolve(code ?? 0));
+        child.on("error", reject);
+        pipes.stdin.on("error", reject);
+      });
+      void exit.catch(() => undefined);
+      pipes.stdin.write(merged);
+      pipes.stdin.end();
+      const exitCode = await exit;
+      if (exitCode !== 0) {
+        log.warn(
+          `[settings] failed to write ${paths.settings} (exit ${exitCode}): ${stderr.trim()}`,
+        );
+        return;
+      }
+      log.info(
+        `[settings] applied ${Object.keys(settings).length} devcontainer setting(s) to ${paths.settings}`,
+      );
+    } catch (err: unknown) {
+      log.warn(
+        `[settings] could not apply devcontainer settings: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  /**
    * Start the server in the container.
    *
    * Launches the server binary in the background using nohup/setsid,
@@ -1018,6 +1114,13 @@ export class ServerManager implements IServerManager {
     const binaryName = this.productInfo.serverApplicationName;
     const logFile = pathPosix.join(installPath, "server.log");
     const pidFile = pathPosix.join(installPath, "server.pid");
+
+    await this.applyMachineSettings(
+      containerId,
+      serverDataDir,
+      config,
+      resolvedUser,
+    );
 
     const log = getLogger();
     const probe = await this.probeRunningServer(containerId, pidFile, logFile);
