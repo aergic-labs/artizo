@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- The kiro build (`aergic.artizo-kiro`) is now disabled. On startup it prompts to install `Artizo Dev Containers` (`aergic.artizo-vscodium`), or to uninstall itself if the replacement is already installed.
+- Renamed the `aergic.artizo-vscodium` listing to `Artizo Dev Containers` (one build for all supported editors).
+
 ## [0.13.1] - 2026-12-29
 
 ### Fixed
