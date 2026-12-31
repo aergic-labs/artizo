@@ -1,10 +1,20 @@
-# Artizo Dev Containers for VSCodium
+# Artizo Dev Containers
 
 {{section:intro}}
 
-Supports VSCodium, code-oss, Trae, Devin, Antigravity, Qoder, Windsurf, IBM Bob,
-and other VS Code forks, detected at runtime from `product.json`
-`applicationName`.
+## Supported editors
+
+Detected at runtime from `product.json` `applicationName`:
+
+- VSCodium
+- IBM Bob
+- Trae
+- Devin (Windsurf)
+- Qoder
+- Antigravity
+- code-oss / VSCode-OSS
+- Cursor
+- Kiro
 
 Sister project to [Zygos](https://github.com/aergic-labs/zygos), our
 remote-ssh extension. Together they provide a complete remote
@@ -19,8 +29,7 @@ development stack: SSH host + devcontainer chaining via
 
 ## Requirements
 
-- A supported VS Code fork: VSCodium, VSCode-OSS, Trae,
-  Devin, Antigravity, Qoder, Windsurf, or other VS Code fork.
+- A supported VS Code family editor (see above).
 {{section:requirements-tail}}
 
 ## Disabling other Dev Containers extensions
@@ -49,7 +58,7 @@ before using Artizo:
 
 ## Getting started
 
-1. Install this extension in VSCodium.
+1. Install this extension in your editor.
 2. Open a folder containing (or about to contain) a
    `.devcontainer/devcontainer.json`.
 3. Run **Artizo: Reopen in Container**.

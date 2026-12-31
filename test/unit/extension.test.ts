@@ -50,6 +50,7 @@ vi.mock("vscode", () => ({
     }),
     showErrorMessage: vi.fn(),
     showInformationMessage: vi.fn(),
+    showWarningMessage: vi.fn().mockResolvedValue(undefined),
   },
   commands: {
     registerCommand: vi.fn().mockReturnValue({ dispose: vi.fn() }),
@@ -144,7 +145,8 @@ function createMockContext(): any {
     extensionUri: { toString: () => "file:///mock/extension/path" },
     logPath: "/mock/log/path",
     extensionMode: 1,
-    extension: { extensionKind: 2, id: "aergic.artizo-kiro" }, // workspace, supported build
+    // workspace, supported (non-deprecated) build
+    extension: { extensionKind: 2, id: "aergic.artizo-vscodium" },
     workspaceState: {
       get: vi.fn().mockReturnValue(false),
       update: vi.fn().mockResolvedValue(undefined),
@@ -219,6 +221,22 @@ describe("extension activation", () => {
     await activate(context);
 
     expect(mockReadSettings).toHaveBeenCalled();
+  });
+
+  it("registers nothing when the deprecated build activates", async () => {
+    const context = createMockContext();
+    context.extension.id = "aergic.artizo-kiro";
+    await activate(context);
+
+    // Nothing past the deprecation guard runs: no resolvers, no services, no
+    // commands, and no activation-time prompts (devcontainer detector, wslc).
+    expect(mockEnsureResolversAvailable).not.toHaveBeenCalled();
+    expect(mockRegisterResolverEarly).not.toHaveBeenCalled();
+    expect(mockCreateServices).not.toHaveBeenCalled();
+    expect(mockRegisterCoreCommands).not.toHaveBeenCalled();
+    expect(mockAutoDetectDevcontainer).not.toHaveBeenCalled();
+    // The deprecation toast is the only thing it does.
+    expect(vscode.window.showWarningMessage).toHaveBeenCalledTimes(1);
   });
 });
 

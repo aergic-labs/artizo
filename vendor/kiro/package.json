@@ -1,16 +1,13 @@
 {
   "name": "artizo-kiro",
   "displayName": "Artizo Dev Containers for Kiro",
-  "description": "Dev containers for Kiro. Dev environment as code with devcontainer.json.",
-  "keywords": [
-    "kiro",
-    "dev container",
-    "dev containers",
-    "devcontainers",
-    "devcontainer",
-    "docker",
-    "remote",
-    "remote development",
-    "containers"
-  ]
+  "description": "Artizo deprecated package, see aergic.artizo-vscodium instead.",
+  "keywords": [],
+  "__strip": {
+    "contributes": true,
+    "activationEvents": [
+      "onResolveRemoteAuthority:artizo-container",
+      "onResolveRemoteAuthority:attached-container"
+    ]
+  }
 }

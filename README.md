@@ -9,9 +9,9 @@ Reduces friction when developing for linux-centric targets on Windows or macOS.
 
 ## Supported editors
 
-- Running [Kiro](https://kiro.dev)? Install [Artizo for Kiro](https://open-vsx.org/extension/aergic/artizo-kiro).
-- Anything else? Install [Artizo for VSCodium](https://open-vsx.org/extension/aergic/artizo-vscodium).
-  Supports: VSCodium, code-oss / VSCode-OSS, Trae, Devin, Antigravity, Qoder, IBM Bob, and other VS Code forks.
+Install [Artizo Dev Containers](https://open-vsx.org/extension/aergic/artizo-vscodium),
+the combined build covering VSCodium, IBM Bob, Trae, Devin, Qoder, Antigravity,
+code-oss / VSCode-OSS, Cursor, Kiro, and other VS Code forks.
 
 ## Features
 
@@ -47,9 +47,9 @@ config into the container
 Microsoft's Dev Containers extension is terrific, but closed-source and locked to
 the official VS Code IDE.
 
-Artizo Dev Containers does the same for Kiro and VSCodium (plus other VS Code
-forks via the VSCodium build), using the open-source `@devcontainers/cli` and
-reimplementing the IDE integration layer from scratch.
+Artizo Dev Containers does the same for the whole VS Code family, using the
+open-source `@devcontainers/cli` and reimplementing the IDE integration layer
+from scratch.
 
 ## Requirements
 
@@ -84,7 +84,7 @@ Everything else is bundled with the extension.
 | `artizo.dotfiles.targetPath` | `~/dotfiles` | Target path for dotfiles inside the container. |
 | `artizo.logLevel` | `info` | Output channel log level: `info`, `debug`, `trace`. |
 | `artizo.fileLog` | `false` | Append logs to one file in the platform state directory so logs survive an SSH window close. |
-| `artizo.forwardAuthToken` | `true` | Copy the local IDE sign-in token into containers on setup so the server inside can authenticate on its own. Currently applies to Kiro only. |
+| `artizo.forwardAuthToken` | `true` | Copy the local IDE sign-in token into containers on setup so the server inside can authenticate on its own. Currently applies to forks that expose auth files. |
 | `artizo.serverDownload` | `{}` | Server download config. Use the wizard (**Artizo: Configure Server Download**) instead of editing directly. |
 <!-- END:configuration -->
 
