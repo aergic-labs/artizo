@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const dryRun = process.argv.includes('--dry-run');
+const checkChangelog = process.argv.includes('--check-changelog');
 
 function git(args) {
   return execFileSync('git', args, {
@@ -75,6 +76,9 @@ function stampChangelog(version, lastTag, write) {
   if (open.length > 1) {
     fail(`CHANGELOG.md has ${open.length} '## [Unreleased]' sections; keep one.`);
   }
+  if (open[0] !== heads[0]) {
+    fail("CHANGELOG.md '## [Unreleased]' section must be the first '## ' section at the top.");
+  }
   const start = open[0];
   const end = heads.find((i) => i > start) ?? lines.length;
   const notes = lines.slice(start + 1, end).join('\n').trim();
@@ -108,6 +112,12 @@ function stampChangelog(version, lastTag, write) {
     writeFileSync('CHANGELOG.md', lines.join('\n'), 'utf8');
   }
   return notes;
+}
+
+if (checkChangelog) {
+  stampChangelog('0.0.0', '', false);
+  console.log('release: CHANGELOG.md has a valid [Unreleased] section');
+  process.exit(0);
 }
 
 let lastTag = '';
