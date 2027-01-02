@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- The PR `changelog` check now validates `CHANGELOG.md`'s `## [Unreleased]` section with `node scripts/release.mjs --check-changelog` so a stale branch cannot merge a changelog that would fail the release after merge.
+
 ## [0.14.0] - 2026-12-31
 
 ### Changed
